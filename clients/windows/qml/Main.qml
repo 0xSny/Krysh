@@ -1384,20 +1384,6 @@ ApplicationWindow {
                                 }
 
                                 GlassButton {
-                                    visible: sidebarSection === "hosts" && card.hovered
-                                    text: "SFTP"
-                                    variant: "ghost"
-                                    implicitWidth: 40
-                                    implicitHeight: 26
-                                    fontSize: 10
-                                    tooltip: "在 SFTP 中打开"
-                                    onClicked: {
-                                        workspaceMode = "sftp"
-                                        sftpController.connectHost(modelData.id)
-                                    }
-                                }
-
-                                GlassButton {
                                     visible: sidebarSection === "keys"
                                     text: "上传"
                                     variant: "secondary"
@@ -1426,37 +1412,6 @@ ApplicationWindow {
                                     implicitHeight: 26
                                     fontSize: 11
                                     onClicked: scriptRunDialog.openForScript(modelData)
-                                }
-
-                                GlassButton {
-                                    visible: card.hovered && (sidebarSection === "hosts" || sidebarSection === "keys" ||
-                                             sidebarSection === "snippets" || sidebarSection === "scripts")
-                                    text: "编辑"
-                                    variant: "ghost"
-                                    implicitWidth: 36
-                                    implicitHeight: 26
-                                    fontSize: 11
-                                    onClicked: {
-                                        if (sidebarSection === "hosts") {
-                                            hostEditorDialog.openForEdit(modelData)
-                                        } else if (sidebarSection === "keys") {
-                                            keyEditorDialog.openForEdit(modelData)
-                                        } else if (sidebarSection === "snippets") {
-                                            snippetEditorDialog.openForEdit(modelData)
-                                        } else if (sidebarSection === "scripts") {
-                                            scriptEditorDialog.openForEdit(modelData)
-                                        }
-                                    }
-                                }
-
-                                GlassButton {
-                                    visible: card.hovered
-                                    text: "删除"
-                                    variant: "ghost"
-                                    implicitWidth: 36
-                                    implicitHeight: 26
-                                    fontSize: 11
-                                    onClicked: mainWindow.confirmDelete(sidebarSection, modelData)
                                 }
                             }
                         }
