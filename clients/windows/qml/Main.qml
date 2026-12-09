@@ -326,56 +326,67 @@ ApplicationWindow {
         }
     }
 
+    // Current binding of a shortcut action, for tooltips / hints ("" when the user disabled it).
+    function keyHint(actionId) {
+        const seqs = keybindings.bindings[actionId]
+        return seqs && seqs.length > 0 ? keybindings.labels[actionId] : ""
+    }
+    function keyParen(actionId) {
+        const k = keyHint(actionId)
+        return k !== "" ? " (" + k + ")" : ""
+    }
+
     function focusSearch() {
         sidebarVisible = true
         searchBox.forceActiveFocus()
         searchBox.selectAll()
     }
 
-    // ---------- Global keyboard shortcuts (Windows Terminal-style Ctrl+Shift chords so they never
-    // collide with shell / readline / tmux control keys) ----------
+    // ---------- Global keyboard shortcuts. Defaults are Windows Terminal-style Ctrl+Shift chords so
+    // they never collide with shell / readline / tmux control keys; users rebind them in
+    // 设置 → 快捷键 (KeybindingManager). Copy / paste are handled inside TerminalCanvasItem. ----------
     Shortcut {
-        sequence: "Ctrl+Shift+N"
+        sequences: keybindings.bindings["app.quickConnect"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: quickConnectDialog.openClean()
     }
     Shortcut {
-        sequence: "Ctrl+Shift+T"
+        sequences: keybindings.bindings["tab.newLocal"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: mainWindow.openLocalShell("powershell")
     }
     Shortcut {
-        sequence: "Ctrl+Shift+W"
+        sequences: keybindings.bindings["tab.close"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen && sessionManager.tabs.length > 0
         onActivated: mainWindow.closeCurrentTab()
     }
     Shortcut {
-        sequences: ["Ctrl+Tab", "Ctrl+PgDown"]
+        sequences: keybindings.bindings["tab.next"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: mainWindow.cycleTab(1)
     }
     Shortcut {
-        sequences: ["Ctrl+Shift+Tab", "Ctrl+Shift+Backtab", "Ctrl+PgUp"]
+        sequences: keybindings.bindings["tab.prev"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: mainWindow.cycleTab(-1)
     }
     Shortcut {
-        sequences: ["Ctrl+=", "Ctrl++"]
+        sequences: keybindings.bindings["terminal.zoomIn"]
         enabled: mainWindow.workspaceReady
         onActivated: sessionManager.fontSize = sessionManager.fontSize + 1
     }
     Shortcut {
-        sequence: "Ctrl+-"
+        sequences: keybindings.bindings["terminal.zoomOut"]
         enabled: mainWindow.workspaceReady
         onActivated: sessionManager.fontSize = sessionManager.fontSize - 1
     }
     Shortcut {
-        sequence: "Ctrl+0"
+        sequences: keybindings.bindings["terminal.zoomReset"]
         enabled: mainWindow.workspaceReady
         onActivated: sessionManager.fontSize = 10
     }
     Shortcut {
-        sequence: "Ctrl+Shift+F"
+        sequences: keybindings.bindings["terminal.find"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: {
             if (workspaceMode === "terminal" && sessionManager.activeTab !== null) findBar.show()
@@ -383,27 +394,27 @@ ApplicationWindow {
         }
     }
     Shortcut {
-        sequence: "Ctrl+Shift+K"
+        sequences: keybindings.bindings["app.search"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: mainWindow.focusSearch()
     }
     Shortcut {
-        sequences: ["F3", "Shift+F3"]
+        sequences: keybindings.bindings["terminal.findNext"]
         enabled: mainWindow.workspaceReady && findBar.visible
         onActivated: findBar.target.searchPrevious()
     }
     Shortcut {
-        sequence: "Ctrl+Shift+B"
+        sequences: keybindings.bindings["app.toggleSidebar"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: sidebarVisible = !sidebarVisible
     }
     Shortcut {
-        sequence: "Ctrl+,"
+        sequences: keybindings.bindings["app.settings"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: settingsDialog.open()
     }
     Shortcut {
-        sequence: "Ctrl+Shift+L"
+        sequences: keybindings.bindings["app.lockVault"]
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: vaultController.lockVault()
     }
@@ -573,7 +584,7 @@ ApplicationWindow {
                 color: shellMenuItem.highlighted ? Theme.surfaceHover : "transparent"
             }
         }
-        MenuItem { text: "PowerShell (本地 ConPTY)    Ctrl+Shift+T"; onTriggered: mainWindow.openLocalShell("powershell") }
+        MenuItem { text: "PowerShell (本地 ConPTY)    " + mainWindow.keyHint("tab.newLocal"); onTriggered: mainWindow.openLocalShell("powershell") }
         MenuItem { text: "Command Prompt (CMD)"; onTriggered: mainWindow.openLocalShell("cmd") }
         MenuItem { text: "WSL2 Linux"; onTriggered: mainWindow.openLocalShell("wsl") }
     }
@@ -680,7 +691,7 @@ ApplicationWindow {
                         onClicked: sidebarVisible = !sidebarVisible
                     }
                     ToolTip.visible: sidebarToggleHover.containsMouse
-                    ToolTip.text: sidebarVisible ? "收起列表 (Ctrl+Shift+B)" : "展开列表 (Ctrl+Shift+B)"
+                    ToolTip.text: (sidebarVisible ? "收起列表" : "展开列表") + mainWindow.keyParen("app.toggleSidebar")
                     ToolTip.delay: 500
                 }
 
@@ -853,7 +864,7 @@ ApplicationWindow {
                                             onClicked: sessionManager.closeTab(modelData.index)
                                         }
                                         ToolTip.visible: closeHover.containsMouse
-                                        ToolTip.text: "关闭 (Ctrl+Shift+W / 中键)"
+                                        ToolTip.text: "关闭 (" + (mainWindow.keyHint("tab.close") !== "" ? mainWindow.keyHint("tab.close") + " / " : "") + "中键)"
                                         ToolTip.delay: 600
                                     }
                                 }
@@ -879,7 +890,7 @@ ApplicationWindow {
                             implicitWidth: 56
                             implicitHeight: 30
                             fontSize: 12
-                            tooltip: "快速连接 SSH (Ctrl+Shift+N)"
+                            tooltip: "快速连接 SSH" + mainWindow.keyParen("app.quickConnect")
                             onClicked: quickConnectDialog.openClean()
                         }
 
@@ -889,7 +900,7 @@ ApplicationWindow {
                             implicitWidth: 68
                             implicitHeight: 30
                             fontSize: 12
-                            tooltip: "本地终端 (Ctrl+Shift+T 打开 PowerShell)"
+                            tooltip: "本地终端" + (mainWindow.keyHint("tab.newLocal") !== "" ? " (" + mainWindow.keyHint("tab.newLocal") + " 打开 PowerShell)" : "")
                             onClicked: localShellMenu.popup()
                         }
                     }
@@ -1107,7 +1118,7 @@ ApplicationWindow {
                             onClicked: settingsDialog.open()
                         }
                         ToolTip.visible: settingsHover.containsMouse
-                        ToolTip.text: "设置 (Ctrl+,)"
+                        ToolTip.text: "设置" + mainWindow.keyParen("app.settings")
                         ToolTip.delay: 500
                     }
                 }
@@ -1171,7 +1182,7 @@ ApplicationWindow {
                             id: searchBox
                             Layout.fillWidth: true
                             implicitHeight: 32
-                            placeholderText: "搜索…  Ctrl+Shift+K"
+                            placeholderText: "搜索…  " + mainWindow.keyHint("app.search")
                             font.family: Theme.fontSans
                             font.pixelSize: 12
                             onTextChanged: searchQuery = text.trim().toLowerCase()
@@ -1246,7 +1257,7 @@ ApplicationWindow {
                             lineHeight: 1.3
                             text: {
                                 if (searchQuery !== "") return "没有匹配「" + searchBox.text.trim() + "」的条目"
-                                if (sidebarSection === "hosts") return "还没有保存的主机\n点击右上角 + 添加，或用 Ctrl+Shift+N 快速直连"
+                                if (sidebarSection === "hosts") return "还没有保存的主机\n点击右上角 + 添加" + (mainWindow.keyHint("app.quickConnect") !== "" ? "，或用 " + mainWindow.keyHint("app.quickConnect") + " 快速直连" : "")
                                 if (sidebarSection === "keys") return "还没有 SSH 密钥\n点击 + 生成新密钥或导入已有私钥"
                                 if (sidebarSection === "snippets") return "还没有命令片段\n把常用命令存成片段，一键发送到终端"
                                 if (sidebarSection === "scripts") return "还没有脚本\n脚本可批量在多台主机上执行"
@@ -1504,7 +1515,19 @@ ApplicationWindow {
                     Text {
                         Layout.alignment: Qt.AlignHCenter
                         Layout.topMargin: 6
-                        text: "Ctrl+Shift+N 快速连接 · Ctrl+Shift+T 本地终端 · Ctrl+Tab 切换标签 · Ctrl+Shift+K 搜索主机"
+                        visible: text !== ""
+                        text: {
+                            const parts = []
+                            const add = function(id, label) {
+                                const k = mainWindow.keyHint(id)
+                                if (k !== "") parts.push(k + " " + label)
+                            }
+                            add("app.quickConnect", "快速连接")
+                            add("tab.newLocal", "本地终端")
+                            add("tab.next", "切换标签")
+                            add("app.search", "搜索主机")
+                            return parts.join(" · ")
+                        }
                         font.family: Theme.fontSans
                         font.pixelSize: 11
                         color: Theme.textMuted
@@ -1657,7 +1680,7 @@ ApplicationWindow {
                                 variant: "ghost"
                                 implicitWidth: 28
                                 implicitHeight: 26
-                                tooltip: "缩小字号 (Ctrl+-)"
+                                tooltip: "缩小字号" + mainWindow.keyParen("terminal.zoomOut")
                                 onClicked: sessionManager.fontSize = sessionManager.fontSize - 1
                             }
                             GlassButton {
@@ -1665,7 +1688,7 @@ ApplicationWindow {
                                 variant: "ghost"
                                 implicitWidth: 28
                                 implicitHeight: 26
-                                tooltip: "放大字号 (Ctrl+=，Ctrl+0 还原)"
+                                tooltip: "放大字号" + mainWindow.keyParen("terminal.zoomIn")
                                 onClicked: sessionManager.fontSize = sessionManager.fontSize + 1
                             }
                             GlassButton {
@@ -1674,7 +1697,7 @@ ApplicationWindow {
                                 implicitWidth: 40
                                 implicitHeight: 26
                                 fontSize: 11
-                                tooltip: "在终端输出中查找 (Ctrl+Shift+F)"
+                                tooltip: "在终端输出中查找" + mainWindow.keyParen("terminal.find")
                                 onClicked: findBar.show()
                             }
                             GlassButton {
@@ -1683,7 +1706,7 @@ ApplicationWindow {
                                 implicitWidth: 40
                                 implicitHeight: 26
                                 fontSize: 11
-                                tooltip: "复制选中内容 (有选区时 Ctrl+C，或 Ctrl+Shift+C)"
+                                tooltip: "复制选中内容" + mainWindow.keyParen("terminal.copy")
                                 onClicked: {
                                     if (sessionManager.focusedPane === 1 && sessionManager.splitMode !== "none") {
                                         secondaryCanvas.copySelection()
@@ -1698,7 +1721,7 @@ ApplicationWindow {
                                 implicitWidth: 40
                                 implicitHeight: 26
                                 fontSize: 11
-                                tooltip: "粘贴 (Ctrl+Shift+V / Shift+Insert / 右键)"
+                                tooltip: "粘贴" + mainWindow.keyParen("terminal.paste")
                                 onClicked: {
                                     if (sessionManager.focusedPane === 1 && sessionManager.splitMode !== "none") {
                                         secondaryCanvas.pasteClipboard()

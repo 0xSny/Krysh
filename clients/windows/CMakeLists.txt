@@ -21,6 +21,8 @@ qt_add_executable(krysh_windows WIN32
   src/controller/cloud_sync_controller.cpp
   src/controller/remote_ops_controller.hpp
   src/controller/remote_ops_controller.cpp
+  src/controller/keybinding_manager.hpp
+  src/controller/keybinding_manager.cpp
   src/terminal/terminal_theme.hpp
   src/terminal/terminal_tab.hpp
   src/terminal/terminal_tab.cpp
@@ -52,6 +54,7 @@ qt_add_qml_module(krysh_windows
     qml/PortForwardEditorDialog.qml
     qml/CloudSyncDialog.qml
     qml/SettingsDialog.qml
+    qml/ShortcutRecorder.qml
     qml/QuickConnectDialog.qml
     qml/HostKeyVerifyDialog.qml
     qml/ConfirmDialog.qml

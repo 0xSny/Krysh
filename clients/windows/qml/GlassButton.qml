@@ -7,6 +7,7 @@ Rectangle {
     property string variant: "secondary" // "primary" | "secondary" | "danger" | "softDanger" | "ghost" | "tab"
     property bool active: false
     property int fontSize: 12
+    property string fontFamily: Theme.fontSans
     property string tooltip: ""
     signal clicked()
 
@@ -49,7 +50,7 @@ Rectangle {
         id: labelItem
         anchors.centerIn: parent
         text: root.text
-        font.family: Theme.fontSans
+        font.family: root.fontFamily
         font.pixelSize: root.fontSize
         font.weight: (variant === "primary" || variant === "danger" || (variant === "tab" && active))
                      ? Font.DemiBold : Font.Normal

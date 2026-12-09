@@ -1,4 +1,5 @@
 #include "controller/cloud_sync_controller.hpp"
+#include "controller/keybinding_manager.hpp"
 #include "controller/port_forward_controller.hpp"
 #include "controller/remote_ops_controller.hpp"
 #include "controller/sftp_controller.hpp"
@@ -65,6 +66,7 @@ int main(int argc, char* argv[]) {
     qmlRegisterType<krysh::win::TerminalCanvasItem>("Krysh", 1, 0, "TerminalCanvasItem");
 
     krysh::win::WindowsBackdrop backdrop;
+    krysh::win::KeybindingManager keybindings;
     krysh::win::VaultController vaultController;
     krysh::win::SessionManager sessionManager(&vaultController);
     krysh::win::SftpController sftpController(&vaultController);
@@ -74,6 +76,7 @@ int main(int argc, char* argv[]) {
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("windowsBackdrop"), &backdrop);
+    engine.rootContext()->setContextProperty(QStringLiteral("keybindings"), &keybindings);
     engine.rootContext()->setContextProperty(QStringLiteral("vaultController"), &vaultController);
     engine.rootContext()->setContextProperty(QStringLiteral("sessionManager"), &sessionManager);
     engine.rootContext()->setContextProperty(QStringLiteral("sftpController"), &sftpController);

@@ -1,4 +1,5 @@
 #include "terminal/terminal_canvas_item.hpp"
+#include "controller/keybinding_manager.hpp"
 #include "terminal/session_manager.hpp"
 
 #include <QDesktopServices>
@@ -695,21 +696,30 @@ void TerminalCanvasItem::keyPressEvent(QKeyEvent* event) {
     const bool ctrl = mods.testFlag(Qt::ControlModifier);
     const bool alt = mods.testFlag(Qt::AltModifier);
 
-    if ((ctrl && shift && event->key() == Qt::Key_C) ||
-        (ctrl && !shift && !alt && event->key() == Qt::Key_Insert)) {
-        copySelection();
-        event->accept();
-        return;
+    // Copy / paste chords are user-configurable (设置 → 快捷键).
+    const KeybindingManager* keys = KeybindingManager::instance();
+    if (keys && keys->matches(QStringLiteral("terminal.copy"), event)) {
+        // A binding that is also a control character (say plain Ctrl+C) only copies while there is
+        // a selection; otherwise the key still reaches the shell.
+        const QKeySequence seq = keys->primary(QStringLiteral("terminal.copy"));
+        const bool shadows = !seq.isEmpty() &&
+                             keys->shadowsTerminalKey(seq.toString(QKeySequence::PortableText));
+        if (has_selection_ || !shadows) {
+            copySelection();
+            if (shadows) clearSelection();
+            event->accept();
+            return;
+        }
     }
     // Windows Terminal convention: Ctrl+C copies when there is a selection, otherwise it is SIGINT.
-    if (ctrl && !shift && !alt && event->key() == Qt::Key_C && has_selection_) {
+    if ((!keys || keys->ctrlCCopiesSelection()) && ctrl && !shift && !alt &&
+        event->key() == Qt::Key_C && has_selection_) {
         copySelection();
         clearSelection();
         event->accept();
         return;
     }
-    if ((ctrl && shift && event->key() == Qt::Key_V) ||
-        (shift && !ctrl && !alt && event->key() == Qt::Key_Insert)) {
+    if (keys && keys->matches(QStringLiteral("terminal.paste"), event)) {
         pasteClipboard();
         event->accept();
         return;
@@ -891,6 +901,11 @@ void TerminalCanvasItem::mousePressEvent(QMouseEvent* event) {
         mgr->setFocusedPane(pane_index_);
     }
     if (event->button() == Qt::RightButton) {
+        const KeybindingManager* keys = KeybindingManager::instance();
+        if (keys && !keys->rightClickCopyPaste()) {
+            event->accept();
+            return;
+        }
         if (has_selection_) {
             copySelection();
             has_selection_ = false;
