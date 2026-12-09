@@ -855,11 +855,14 @@ std::vector<std::uint8_t> TerminalScreen::encode_paste(std::string_view utf8_tex
             vterm_keyboard_start_paste(vt_);
         }
         // Strip bracketed-paste end sequences to prevent command injection from clipboard text.
+        // Erasing one occurrence can splice its neighbours into a new one that starts before
+        // `pos` (e.g. "\x1b[20" + "\x1b[201~" + "1~"), so resume the search far enough back.
         std::string sanitized(utf8_text);
         constexpr std::string_view kEndPaste = "\x1b[201~";
         for (std::size_t pos = sanitized.find(kEndPaste); pos != std::string::npos;
              pos = sanitized.find(kEndPaste, pos)) {
             sanitized.erase(pos, kEndPaste.size());
+            pos = pos >= kEndPaste.size() - 1 ? pos - (kEndPaste.size() - 1) : 0;
         }
         out.insert(out.end(),
                    reinterpret_cast<const std::uint8_t*>(sanitized.data()),

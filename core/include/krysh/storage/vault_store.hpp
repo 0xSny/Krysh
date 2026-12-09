@@ -25,6 +25,16 @@ struct ImportStats {
     std::size_t conflicts = 0;
 };
 
+/// Where records handed to VaultStore::apply_remote_records come from.
+enum class RemoteSource {
+    /// The sync server's current state (pull or push-conflict response): records adopted from
+    /// it are already on the server, so they become `clean`.
+    Server,
+    /// An offline backup bundle: the server may not have these records, so anything adopted
+    /// from it stays `dirty` and is uploaded by the next cloud sync.
+    OfflineBundle,
+};
+
 class VaultStore {
 public:
     struct CreateResult {
@@ -138,7 +148,8 @@ public:
         std::span<const std::pair<std::string, std::uint64_t>> id_versions,
         std::string_view new_cursor = {});
     [[nodiscard]] Result<ImportStats> apply_remote_records(
-        std::span<const sync::SyncRecord> records);
+        std::span<const sync::SyncRecord> records,
+        RemoteSource source = RemoteSource::Server);
 
 private:
     VaultStore(std::filesystem::path vault_dir,

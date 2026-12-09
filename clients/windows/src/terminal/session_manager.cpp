@@ -2,6 +2,7 @@
 
 #include "krysh/core/uuid.hpp"
 
+#include <QMetaObject>
 #include <QSettings>
 #include <QVariantMap>
 #include <algorithm>
@@ -46,6 +47,9 @@ SessionManager::~SessionManager() {
         if (r.thread.joinable()) {
             r.thread.join();
         }
+        for (TerminalTab* tab : r.tabs) {
+            delete tab;
+        }
     }
     reaper_threads_.clear();
 }
@@ -56,11 +60,28 @@ void SessionManager::pruneFinishedReapers() {
             if (it->thread.joinable()) {
                 it->thread.join();
             }
+            // Sessions are fully stopped (worker threads joined), so no new events can be
+            // queued for these tabs; deleting on the GUI thread drops any still pending.
+            for (TerminalTab* tab : it->tabs) {
+                delete tab;
+            }
             it = reaper_threads_.erase(it);
         } else {
             ++it;
         }
     }
+}
+
+void SessionManager::spawnReaper(std::vector<TerminalTab*> tabs) {
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread worker([this, tabs, done]() {
+        for (TerminalTab* tab : tabs) {
+            tab->disconnectSession();
+        }
+        done->store(true, std::memory_order_release);
+        QMetaObject::invokeMethod(this, [this]() { pruneFinishedReapers(); }, Qt::QueuedConnection);
+    });
+    reaper_threads_.push_back(ReaperEntry{std::move(worker), std::move(done), std::move(tabs)});
 }
 
 QVariantList SessionManager::tabs() const {
@@ -467,14 +488,7 @@ void SessionManager::closeTab(int index) {
     emit splitChanged();
     emit focusedPaneChanged();
 
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    reaper_threads_.push_back(ReaperEntry{
-        std::thread([tab, done]() {
-            tab->disconnectSession();
-            delete tab;
-            done->store(true, std::memory_order_release);
-        }),
-        done});
+    spawnReaper({tab});
 }
 
 void SessionManager::closeAllTabs() {
@@ -502,16 +516,7 @@ void SessionManager::closeAllTabs() {
         tab->cancelHostKeyPrompt();
         tab->setParent(nullptr);
     }
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    reaper_threads_.push_back(ReaperEntry{
-        std::thread([doomed = std::move(doomed), done]() mutable {
-            for (TerminalTab* tab : doomed) {
-                tab->disconnectSession();
-                delete tab;
-            }
-            done->store(true, std::memory_order_release);
-        }),
-        done});
+    spawnReaper(std::vector<TerminalTab*>(doomed.begin(), doomed.end()));
 }
 
 void SessionManager::reconnectTab(int index) {

@@ -123,7 +123,7 @@ Result<storage::ImportStats> import_offline_bundle(storage::VaultStore& store,
             records.push_back(std::move(rec));
         }
 
-        return store.apply_remote_records(records);
+        return store.apply_remote_records(records, storage::RemoteSource::OfflineBundle);
     } catch (const std::exception& ex) {
         return std::unexpected(Error::make(ErrorCode::SerializationError, ex.what()));
     }

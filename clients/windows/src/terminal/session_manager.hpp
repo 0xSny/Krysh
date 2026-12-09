@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <thread>
+#include <vector>
 
 namespace krysh::win {
 
@@ -108,10 +109,14 @@ private:
         QString publicKeyBase64;
     };
 
+    /// A reaper thread only tears sessions down (slow: remote timeouts). The tabs themselves are
+    /// QObjects owned by the GUI thread and are deleted there, in pruneFinishedReapers().
     struct ReaperEntry {
         std::thread thread;
         std::shared_ptr<std::atomic<bool>> done;
+        std::vector<TerminalTab*> tabs;
     };
+    void spawnReaper(std::vector<TerminalTab*> tabs);
 
     void launchTab(const QString& title, ssh::SshConnectConfig config);
     void pruneFinishedReapers();

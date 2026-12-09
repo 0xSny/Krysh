@@ -179,6 +179,18 @@ TEST_CASE("TerminalScreen clamps huge dimensions, prevents reentrant renderer de
     auto pasted = screen.encode_paste("safe\x1b[201~;rm -rf /");
     const std::string pasted_str(pasted.begin(), pasted.end());
     REQUIRE(pasted_str == "\x1b[200~safe;rm -rf /\x1b[201~");
+
+    // Removing one end marker must not splice its neighbours into a new one
+    // ("\x1b[20" + "\x1b[201~" + "1~" collapses to "\x1b[201~"), including nested layers.
+    for (const std::string payload : {std::string("a\x1b[20\x1b[201~1~b"),
+                                      std::string("a\x1b[20\x1b[20\x1b[201~1~1~b"),
+                                      std::string("\x1b[201~\x1b[201~b")}) {
+        auto spliced = screen.encode_paste(payload);
+        const std::string spliced_str(spliced.begin(), spliced.end());
+        const std::string inner = spliced_str.substr(6, spliced_str.size() - 12);
+        CHECK(inner.find("\x1b[201~") == std::string::npos);
+        CHECK(spliced_str.rfind("\x1b[201~") == spliced_str.size() - 6);
+    }
 }
 
 TEST_CASE("TerminalScreen find_all searches scrollback and live rows with column mapping", "[terminal]") {

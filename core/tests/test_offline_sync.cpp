@@ -4,7 +4,9 @@
 #include "krysh/storage/vault_store.hpp"
 #include "krysh/sync/offline_bundle.hpp"
 
+#include <algorithm>
 #include <filesystem>
+#include <span>
 #include <nlohmann/json.hpp>
 
 namespace {
@@ -156,6 +158,141 @@ TEST_CASE("Concurrent SSH key conflict preserves both keys instead of silent ove
     REQUIRE(stats_back_repeat.has_value());
     REQUIRE(stats_back_repeat->conflicts == 0);
     REQUIRE((*store_a)->list_ssh_keys()->size() == a_count);
+}
+
+namespace {
+
+bool is_dirty(const krysh::storage::VaultStore& store, const std::string& id) {
+    auto dirty = store.list_dirty_sync_records();
+    REQUIRE(dirty.has_value());
+    return std::any_of(dirty->begin(), dirty->end(), [&](const auto& r) { return r.id == id; });
+}
+
+krysh::sync::SyncRecord find_record(const krysh::storage::VaultStore& store, const std::string& id) {
+    auto all = store.list_all_sync_records();
+    REQUIRE(all.has_value());
+    for (const auto& r : *all) {
+        if (r.id == id) return r;
+    }
+    FAIL("record not found");
+    return {};
+}
+
+}  // namespace
+
+TEST_CASE("Records adopted from an offline bundle stay pending for cloud upload", "[sync]") {
+    TempDirGuard dir_a("krysh_bundle_dirty_a");
+    TempDirGuard dir_b("krysh_bundle_dirty_b");
+    {
+        auto created = krysh::storage::VaultStore::create(dir_a.path, "SyncPass!3",
+                                                          krysh::crypto::KdfParams::testing());
+        REQUIRE(created.has_value());
+    }
+    clone_vault_files(dir_a.path, dir_b.path);
+    auto store_a = krysh::storage::VaultStore::open(dir_a.path, "SyncPass!3");
+    auto store_b = krysh::storage::VaultStore::open(dir_b.path, "SyncPass!3");
+    REQUIRE(store_a.has_value());
+    REQUIRE(store_b.has_value());
+
+    krysh::model::HostEntity h;
+    h.label = "bastion";
+    h.hostname = "10.1.1.1";
+    h.username = "ops";
+    auto stored = (*store_a)->put_host(h);
+    REQUIRE(stored.has_value());
+    const std::string id = stored->meta.id;
+
+    auto bundle = krysh::sync::export_offline_bundle(**store_a);
+    REQUIRE(bundle.has_value());
+    REQUIRE(krysh::sync::import_offline_bundle(**store_b, *bundle).has_value());
+    // B's cloud sync must upload the imported host: it is dirty, and pushable as a new record.
+    REQUIRE(is_dirty(**store_b, id));
+    const auto imported = find_record(**store_b, id);
+    REQUIRE(imported.version == 1);
+
+    // Edit on A, re-export: B adopts the update and still has it pending for upload.
+    h.username = "ops2";
+    REQUIRE((*store_a)->put_host(h, id).has_value());
+    auto bundle2 = krysh::sync::export_offline_bundle(**store_a);
+    REQUIRE(bundle2.has_value());
+    auto stats = krysh::sync::import_offline_bundle(**store_b, *bundle2);
+    REQUIRE(stats.has_value());
+    REQUIRE(stats->updated == 1);
+    REQUIRE(stats->conflicts == 0);
+    REQUIRE(is_dirty(**store_b, id));
+    REQUIRE((*store_b)->get_host(id)->data.username == "ops2");
+
+    // The server already holds that exact record (A pushed it): B treats it as uploaded.
+    const auto server_copy = find_record(**store_a, id);
+    auto confirm = (*store_b)->apply_remote_records(std::span(&server_copy, 1));
+    REQUIRE(confirm.has_value());
+    REQUIRE(confirm->skipped == 1);
+    REQUIRE_FALSE(is_dirty(**store_b, id));
+}
+
+TEST_CASE("Server behind an imported record gets base_version realigned for push", "[sync]") {
+    TempDirGuard dir_a("krysh_behind_a");
+    TempDirGuard dir_b("krysh_behind_b");
+    {
+        auto created = krysh::storage::VaultStore::create(dir_a.path, "SyncPass!4",
+                                                          krysh::crypto::KdfParams::testing());
+        REQUIRE(created.has_value());
+    }
+    clone_vault_files(dir_a.path, dir_b.path);
+    auto store_a = krysh::storage::VaultStore::open(dir_a.path, "SyncPass!4");
+    auto store_b = krysh::storage::VaultStore::open(dir_b.path, "SyncPass!4");
+    REQUIRE(store_a.has_value());
+    REQUIRE(store_b.has_value());
+
+    krysh::model::SnippetEntity s;
+    s.label = "uptime";
+    s.command = "uptime";
+    auto v1 = (*store_a)->put_snippet(s);
+    REQUIRE(v1.has_value());
+    const std::string id = v1->meta.id;
+    const auto server_v1 = find_record(**store_a, id);  // what the server holds
+
+    s.command = "uptime -p";
+    REQUIRE((*store_a)->put_snippet(s, id).has_value());  // v2, only in the backup
+    auto bundle = krysh::sync::export_offline_bundle(**store_a);
+    REQUIRE(bundle.has_value());
+    REQUIRE(krysh::sync::import_offline_bundle(**store_b, *bundle).has_value());
+    REQUIRE(find_record(**store_b, id).base_version == 2);
+
+    // Push conflict returns the server's v1: B must keep v2 and rebase onto v1 so the server
+    // accepts it (BaseVersion == server Version), instead of conflicting forever.
+    auto res = (*store_b)->apply_remote_records(std::span(&server_v1, 1));
+    REQUIRE(res.has_value());
+    const auto after = find_record(**store_b, id);
+    REQUIRE(after.version == 2);
+    REQUIRE(after.base_version == 1);
+    REQUIRE(is_dirty(**store_b, id));
+    REQUIRE((*store_b)->list_snippets()->front().data.command == "uptime -p");
+}
+
+TEST_CASE("Lost push response does not create an SSH key conflict copy", "[sync]") {
+    TempDirGuard dir("krysh_lost_push");
+    auto created = krysh::storage::VaultStore::create(dir.path, "SyncPass!5",
+                                                      krysh::crypto::KdfParams::testing());
+    REQUIRE(created.has_value());
+    auto& store = *created->store;
+
+    krysh::model::SshKeyEntity k;
+    k.label = "deploy";
+    k.key_type = krysh::model::SshKeyType::Ed25519;
+    k.private_key_pem = "KEY-V1";
+    auto stored = store.put_ssh_key(k);
+    REQUIRE(stored.has_value());
+    const std::string id = stored->meta.id;
+
+    // The push reached the server but its response was lost: the next pull returns our own
+    // record while it is still dirty locally.
+    const auto echoed = find_record(store, id);
+    auto res = store.apply_remote_records(std::span(&echoed, 1));
+    REQUIRE(res.has_value());
+    REQUIRE(res->conflicts == 0);
+    REQUIRE(store.list_ssh_keys()->size() == 1);
+    REQUIRE_FALSE(is_dirty(store, id));
 }
 
 TEST_CASE("AEAD AAD v2 rejects metadata tampering (deleted_at_ms, version, updated_at_ms, key_version)",

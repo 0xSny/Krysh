@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sqlcipher/sqlite3.h>
 
@@ -1241,9 +1242,15 @@ Result<void> VaultStore::mark_records_synced(
     return tx.commit();
 }
 
-Result<ImportStats> VaultStore::apply_remote_records(std::span<const sync::SyncRecord> records) {
+Result<ImportStats> VaultStore::apply_remote_records(std::span<const sync::SyncRecord> records,
+                                                    RemoteSource source) {
     TransactionGuard tx(db_);
     if (auto b = tx.begin(); !b) return std::unexpected(b.error());
+
+    const bool from_bundle = source == RemoteSource::OfflineBundle;
+    // Records adopted from the server are already uploaded; records adopted from a backup may
+    // not be, so they stay dirty and the next cloud sync pushes them.
+    const std::string_view adopted_state = from_bundle ? "dirty" : "clean";
 
     auto rebase_local_dirty_record = [&](std::string_view id, std::uint64_t new_base_version,
                                          std::uint64_t rebased_version) -> Result<void> {
@@ -1311,6 +1318,61 @@ Result<ImportStats> VaultStore::apply_remote_records(std::span<const sync::SyncR
         return {};
     };
 
+    // Replace the local row with the incoming record as-is (ciphertext stays bound to its own
+    // version/metadata through the AAD).
+    auto adopt_remote_record = [&](const sync::SyncRecord& rec) -> Result<void> {
+        StmtGuard upd;
+        static constexpr const char* kUpdSql = R"SQL(
+            UPDATE sync_entities
+            SET schema_version = ?, version = ?, base_version = ?, updated_at_ms = ?,
+                deleted_at_ms = ?, sync_state = ?, key_version = ?, nonce = ?, ciphertext = ?
+            WHERE id = ?;
+        )SQL";
+        if (sqlite3_prepare_v2(db_, kUpdSql, -1, upd.out(), nullptr) != SQLITE_OK) {
+            return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
+        }
+        sqlite3_bind_int(upd.get(), 1, static_cast<int>(rec.schema_version));
+        sqlite3_bind_int64(upd.get(), 2, static_cast<sqlite3_int64>(rec.version));
+        sqlite3_bind_int64(upd.get(), 3, static_cast<sqlite3_int64>(rec.version));
+        sqlite3_bind_int64(upd.get(), 4, rec.updated_at_ms);
+        if (rec.deleted_at_ms.has_value()) {
+            sqlite3_bind_int64(upd.get(), 5, *rec.deleted_at_ms);
+        } else {
+            sqlite3_bind_null(upd.get(), 5);
+        }
+        sqlite3_bind_text(upd.get(), 6, adopted_state.data(),
+                          static_cast<int>(adopted_state.size()), SQLITE_STATIC);
+        sqlite3_bind_int(upd.get(), 7, static_cast<int>(rec.key_version));
+        sqlite3_bind_blob(upd.get(), 8, rec.payload.nonce.data(),
+                          static_cast<int>(rec.payload.nonce.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(upd.get(), 9, rec.payload.ciphertext.data(),
+                          static_cast<int>(rec.payload.ciphertext.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(upd.get(), 10, rec.id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(upd.get()) != SQLITE_DONE) {
+            return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
+        }
+        return {};
+    };
+
+    // Metadata-only update (base_version / sync_state are not part of the AEAD AAD).
+    auto set_sync_meta = [&](const std::string& id, std::uint64_t base_version,
+                             std::string_view state) -> Result<void> {
+        StmtGuard stmt;
+        if (sqlite3_prepare_v2(
+                db_, "UPDATE sync_entities SET base_version = ?, sync_state = ? WHERE id = ?;", -1,
+                stmt.out(), nullptr) != SQLITE_OK) {
+            return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
+        }
+        sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(base_version));
+        sqlite3_bind_text(stmt.get(), 2, state.data(), static_cast<int>(state.size()),
+                          SQLITE_STATIC);
+        sqlite3_bind_text(stmt.get(), 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
+        }
+        return {};
+    };
+
     ImportStats stats;
     for (const auto& rec : records) {
         if (rec.vault_id != header_.vault_id) {
@@ -1323,208 +1385,186 @@ Result<ImportStats> VaultStore::apply_remote_records(std::span<const sync::SyncR
             return std::unexpected(plaintext.error());
         }
 
-        bool exists = false;
-        model::EntityType local_type = rec.entity_type;
-        std::uint64_t local_version = 0;
-        std::uint64_t local_base = 0;
-        std::int64_t local_updated_at_ms = 0;
-        std::optional<std::int64_t> local_deleted_at_ms;
-        std::string local_state;
-        {
-            StmtGuard check;
-            if (sqlite3_prepare_v2(
-                    db_,
-                    "SELECT entity_type, version, base_version, updated_at_ms, deleted_at_ms, sync_state "
-                    "FROM sync_entities WHERE id = ?;",
-                    -1, check.out(), nullptr) != SQLITE_OK) {
-                if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                return std::unexpected(
-                    Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
-            }
-            sqlite3_bind_text(check.get(), 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
-            const int rc = sqlite3_step(check.get());
-            if (rc == SQLITE_ROW) {
-                exists = true;
-                const auto* type_ptr =
-                    reinterpret_cast<const char*>(sqlite3_column_text(check.get(), 0));
-                auto parsed_type = model::entity_type_from_string(type_ptr ? type_ptr : "");
-                if (!parsed_type) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                    return std::unexpected(parsed_type.error());
+        auto apply_one = [&]() -> Result<void> {
+            bool exists = false;
+            model::EntityType local_type = rec.entity_type;
+            std::uint64_t local_version = 0;
+            std::uint64_t local_base = 0;
+            std::int64_t local_updated_at_ms = 0;
+            std::optional<std::int64_t> local_deleted_at_ms;
+            std::string local_state;
+            bool identical = false;
+            {
+                StmtGuard check;
+                if (sqlite3_prepare_v2(
+                        db_,
+                        "SELECT entity_type, version, base_version, updated_at_ms, deleted_at_ms, "
+                        "sync_state, nonce, ciphertext FROM sync_entities WHERE id = ?;",
+                        -1, check.out(), nullptr) != SQLITE_OK) {
+                    return std::unexpected(
+                        Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
                 }
-                local_type = *parsed_type;
-                local_version =
-                    static_cast<std::uint64_t>(sqlite3_column_int64(check.get(), 1));
-                local_base =
-                    static_cast<std::uint64_t>(sqlite3_column_int64(check.get(), 2));
-                local_updated_at_ms = sqlite3_column_int64(check.get(), 3);
-                if (sqlite3_column_type(check.get(), 4) != SQLITE_NULL) {
-                    local_deleted_at_ms = sqlite3_column_int64(check.get(), 4);
-                }
-                const auto* state_ptr =
-                    reinterpret_cast<const char*>(sqlite3_column_text(check.get(), 5));
-                local_state = state_ptr ? state_ptr : "dirty";
-            } else if (rc != SQLITE_DONE) {
-                if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                return std::unexpected(
-                    Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
-            }
-        }
+                sqlite3_bind_text(check.get(), 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
+                const int rc = sqlite3_step(check.get());
+                if (rc == SQLITE_ROW) {
+                    exists = true;
+                    const auto* type_ptr =
+                        reinterpret_cast<const char*>(sqlite3_column_text(check.get(), 0));
+                    auto parsed_type = model::entity_type_from_string(type_ptr ? type_ptr : "");
+                    if (!parsed_type) {
+                        return std::unexpected(parsed_type.error());
+                    }
+                    local_type = *parsed_type;
+                    local_version =
+                        static_cast<std::uint64_t>(sqlite3_column_int64(check.get(), 1));
+                    local_base =
+                        static_cast<std::uint64_t>(sqlite3_column_int64(check.get(), 2));
+                    local_updated_at_ms = sqlite3_column_int64(check.get(), 3);
+                    if (sqlite3_column_type(check.get(), 4) != SQLITE_NULL) {
+                        local_deleted_at_ms = sqlite3_column_int64(check.get(), 4);
+                    }
+                    const auto* state_ptr =
+                        reinterpret_cast<const char*>(sqlite3_column_text(check.get(), 5));
+                    local_state = state_ptr ? state_ptr : "dirty";
 
-        if (exists && local_type != rec.entity_type) {
-            if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-            return std::unexpected(Error::make(
-                ErrorCode::StorageCorrupted, "Remote record entity_type mismatches existing row"));
-        }
+                    const void* nonce_ptr = sqlite3_column_blob(check.get(), 6);
+                    const int nonce_len = sqlite3_column_bytes(check.get(), 6);
+                    const void* ct_ptr = sqlite3_column_blob(check.get(), 7);
+                    const int ct_len = sqlite3_column_bytes(check.get(), 7);
+                    identical =
+                        rec.version == local_version && nonce_ptr && ct_ptr &&
+                        nonce_len == static_cast<int>(rec.payload.nonce.size()) &&
+                        ct_len == static_cast<int>(rec.payload.ciphertext.size()) &&
+                        std::memcmp(nonce_ptr, rec.payload.nonce.data(),
+                                    rec.payload.nonce.size()) == 0 &&
+                        std::memcmp(ct_ptr, rec.payload.ciphertext.data(),
+                                    rec.payload.ciphertext.size()) == 0;
+                } else if (rc != SQLITE_DONE) {
+                    return std::unexpected(
+                        Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
+                }
+            }
 
-        if (!exists) {
-            // New record from remote
-            StmtGuard ins;
-            static constexpr const char* kInsSql = R"SQL(
-                INSERT INTO sync_entities(
-                    id, vault_id, entity_type, schema_version, version, base_version,
-                    updated_at_ms, deleted_at_ms, sync_state, key_version, nonce, ciphertext
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'clean', ?, ?, ?);
-            )SQL";
-            if (sqlite3_prepare_v2(db_, kInsSql, -1, ins.out(), nullptr) != SQLITE_OK) {
-                if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
+            if (exists && local_type != rec.entity_type) {
+                return std::unexpected(Error::make(
+                    ErrorCode::StorageCorrupted, "Remote record entity_type mismatches existing row"));
             }
-            const std::string_view type_str = model::to_string(rec.entity_type);
-            sqlite3_bind_text(ins.get(), 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(ins.get(), 2, rec.vault_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(ins.get(), 3, type_str.data(), static_cast<int>(type_str.size()),
-                              SQLITE_STATIC);
-            sqlite3_bind_int(ins.get(), 4, static_cast<int>(rec.schema_version));
-            sqlite3_bind_int64(ins.get(), 5, static_cast<sqlite3_int64>(rec.version));
-            sqlite3_bind_int64(ins.get(), 6, static_cast<sqlite3_int64>(rec.version));
-            sqlite3_bind_int64(ins.get(), 7, rec.updated_at_ms);
-            if (rec.deleted_at_ms.has_value()) {
-                sqlite3_bind_int64(ins.get(), 8, *rec.deleted_at_ms);
-            } else {
-                sqlite3_bind_null(ins.get(), 8);
-            }
-            sqlite3_bind_int(ins.get(), 9, static_cast<int>(rec.key_version));
-            sqlite3_bind_blob(ins.get(), 10, rec.payload.nonce.data(),
-                              static_cast<int>(rec.payload.nonce.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_blob(ins.get(), 11, rec.payload.ciphertext.data(),
-                              static_cast<int>(rec.payload.ciphertext.size()), SQLITE_TRANSIENT);
 
-            if (sqlite3_step(ins.get()) != SQLITE_DONE) {
-                if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
-            }
-            if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-            ++stats.inserted;
-            continue;
-        }
-
-        if (local_state == "clean" && rec.version > local_version) {
-            StmtGuard upd;
-            static constexpr const char* kUpdSql = R"SQL(
-                UPDATE sync_entities
-                SET schema_version = ?, version = ?, base_version = ?, updated_at_ms = ?,
-                    deleted_at_ms = ?, sync_state = 'clean', key_version = ?, nonce = ?, ciphertext = ?
-                WHERE id = ?;
-            )SQL";
-            if (sqlite3_prepare_v2(db_, kUpdSql, -1, upd.out(), nullptr) != SQLITE_OK) {
-                if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
-            }
-            sqlite3_bind_int(upd.get(), 1, static_cast<int>(rec.schema_version));
-            sqlite3_bind_int64(upd.get(), 2, static_cast<sqlite3_int64>(rec.version));
-            sqlite3_bind_int64(upd.get(), 3, static_cast<sqlite3_int64>(rec.version));
-            sqlite3_bind_int64(upd.get(), 4, rec.updated_at_ms);
-            if (rec.deleted_at_ms.has_value()) {
-                sqlite3_bind_int64(upd.get(), 5, *rec.deleted_at_ms);
-            } else {
-                sqlite3_bind_null(upd.get(), 5);
-            }
-            sqlite3_bind_int(upd.get(), 6, static_cast<int>(rec.key_version));
-            sqlite3_bind_blob(upd.get(), 7, rec.payload.nonce.data(),
-                              static_cast<int>(rec.payload.nonce.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_blob(upd.get(), 8, rec.payload.ciphertext.data(),
-                              static_cast<int>(rec.payload.ciphertext.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(upd.get(), 9, rec.id.c_str(), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(upd.get()) != SQLITE_DONE) {
-                if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                return std::unexpected(Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
-            }
-            ++stats.updated;
-        } else if (local_state == "dirty" && rec.version > local_base) {
-            const std::uint64_t rebased_ver = (std::max)(local_version, rec.version) + 1;
-            // Never silently overwrite dirty SSH keys: preserve remote copy with a new UUIDv7
-            // and rebase the local record onto the remote version so sync converges cleanly.
-            if (rec.entity_type == model::EntityType::SshKey && !rec.deleted_at_ms.has_value()) {
-                auto remote_key = model::ssh_key_from_json(*plaintext);
-                if (!remote_key) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                    return std::unexpected(remote_key.error());
-                }
-                remote_key->label += " (conflict copy)";
-                auto copy_res = put_ssh_key(*remote_key, std::nullopt);
-                if (!copy_res) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                    return std::unexpected(copy_res.error());
-                }
-                if (auto rb = rebase_local_dirty_record(rec.id, rec.version, rebased_ver); !rb) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                    return std::unexpected(rb.error());
-                }
-            } else if (rec.entity_type == model::EntityType::SshKey &&
-                       rec.deleted_at_ms.has_value() && !local_deleted_at_ms.has_value()) {
-                // Do not let a remote tombstone delete a locally modified active SSH key.
-                if (auto rb = rebase_local_dirty_record(rec.id, rec.version, rebased_ver); !rb) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                    return std::unexpected(rb.error());
-                }
-            } else if (rec.updated_at_ms >= local_updated_at_ms) {
-                // Remote is newer or tied: adopt remote record cleanly so state converges.
-                StmtGuard upd;
-                static constexpr const char* kUpdSql = R"SQL(
-                    UPDATE sync_entities
-                    SET schema_version = ?, version = ?, base_version = ?, updated_at_ms = ?,
-                        deleted_at_ms = ?, sync_state = 'clean', key_version = ?, nonce = ?, ciphertext = ?
-                    WHERE id = ?;
+            if (!exists) {
+                StmtGuard ins;
+                static constexpr const char* kInsSql = R"SQL(
+                    INSERT INTO sync_entities(
+                        id, vault_id, entity_type, schema_version, version, base_version,
+                        updated_at_ms, deleted_at_ms, sync_state, key_version, nonce, ciphertext
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 )SQL";
-                if (sqlite3_prepare_v2(db_, kUpdSql, -1, upd.out(), nullptr) != SQLITE_OK) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
+                if (sqlite3_prepare_v2(db_, kInsSql, -1, ins.out(), nullptr) != SQLITE_OK) {
                     return std::unexpected(
                         Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
                 }
-                sqlite3_bind_int(upd.get(), 1, static_cast<int>(rec.schema_version));
-                sqlite3_bind_int64(upd.get(), 2, static_cast<sqlite3_int64>(rec.version));
-                sqlite3_bind_int64(upd.get(), 3, static_cast<sqlite3_int64>(rec.version));
-                sqlite3_bind_int64(upd.get(), 4, rec.updated_at_ms);
+                const std::string_view type_str = model::to_string(rec.entity_type);
+                sqlite3_bind_text(ins.get(), 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(ins.get(), 2, rec.vault_id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(ins.get(), 3, type_str.data(), static_cast<int>(type_str.size()),
+                                  SQLITE_STATIC);
+                sqlite3_bind_int(ins.get(), 4, static_cast<int>(rec.schema_version));
+                sqlite3_bind_int64(ins.get(), 5, static_cast<sqlite3_int64>(rec.version));
+                sqlite3_bind_int64(ins.get(), 6, static_cast<sqlite3_int64>(rec.version));
+                sqlite3_bind_int64(ins.get(), 7, rec.updated_at_ms);
                 if (rec.deleted_at_ms.has_value()) {
-                    sqlite3_bind_int64(upd.get(), 5, *rec.deleted_at_ms);
+                    sqlite3_bind_int64(ins.get(), 8, *rec.deleted_at_ms);
                 } else {
-                    sqlite3_bind_null(upd.get(), 5);
+                    sqlite3_bind_null(ins.get(), 8);
                 }
-                sqlite3_bind_int(upd.get(), 6, static_cast<int>(rec.key_version));
-                sqlite3_bind_blob(upd.get(), 7, rec.payload.nonce.data(),
+                sqlite3_bind_text(ins.get(), 9, adopted_state.data(),
+                                  static_cast<int>(adopted_state.size()), SQLITE_STATIC);
+                sqlite3_bind_int(ins.get(), 10, static_cast<int>(rec.key_version));
+                sqlite3_bind_blob(ins.get(), 11, rec.payload.nonce.data(),
                                   static_cast<int>(rec.payload.nonce.size()), SQLITE_TRANSIENT);
-                sqlite3_bind_blob(upd.get(), 8, rec.payload.ciphertext.data(),
-                                  static_cast<int>(rec.payload.ciphertext.size()), SQLITE_TRANSIENT);
-                sqlite3_bind_text(upd.get(), 9, rec.id.c_str(), -1, SQLITE_TRANSIENT);
-                if (sqlite3_step(upd.get()) != SQLITE_DONE) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
+                sqlite3_bind_blob(ins.get(), 12, rec.payload.ciphertext.data(),
+                                  static_cast<int>(rec.payload.ciphertext.size()),
+                                  SQLITE_TRANSIENT);
+                if (sqlite3_step(ins.get()) != SQLITE_DONE) {
                     return std::unexpected(
                         Error::make(ErrorCode::StorageIoFailed, sqlite3_errmsg(db_)));
                 }
-            } else {
-                // Local edit is newer: rebase & re-encrypt local dirty record onto server version.
-                if (auto rb = rebase_local_dirty_record(rec.id, rec.version, rebased_ver); !rb) {
-                    if (!plaintext->empty()) sodium_memzero(plaintext->data(), plaintext->size());
-                    return std::unexpected(rb.error());
-                }
+                ++stats.inserted;
+                return {};
             }
-            ++stats.conflicts;
-        } else {
+
+            // Local edits not yet merged anywhere have version > base_version; a record that is
+            // clean, or only waiting to be uploaded after a backup import, has version == base.
+            const bool has_local_edits = local_version > local_base;
+
+            if (identical) {
+                // Same encrypted record we already hold. From the server this also confirms an
+                // upload whose response was lost, so it is no longer pending.
+                if (!from_bundle && local_state != "clean") {
+                    if (auto r = set_sync_meta(rec.id, rec.version, "clean"); !r) return r;
+                }
+                ++stats.skipped;
+                return {};
+            }
+
+            if (!has_local_edits && rec.version > local_version) {
+                if (auto r = adopt_remote_record(rec); !r) return r;
+                ++stats.updated;
+                return {};
+            }
+
+            const bool diverged = has_local_edits ? rec.version > local_base
+                                                  : rec.version == local_version;
+            if (diverged) {
+                const std::uint64_t rebased_ver = (std::max)(local_version, rec.version) + 1;
+                if (rec.entity_type == model::EntityType::SshKey && !rec.deleted_at_ms.has_value()) {
+                    // Never silently overwrite SSH keys: keep the remote copy under a new
+                    // UUIDv7 and rebase the local record onto the remote version.
+                    auto remote_key = model::ssh_key_from_json(*plaintext);
+                    if (!remote_key) return std::unexpected(remote_key.error());
+                    remote_key->label += " (conflict copy)";
+                    if (auto copy_res = put_ssh_key(*remote_key, std::nullopt); !copy_res) {
+                        return std::unexpected(copy_res.error());
+                    }
+                    if (auto rb = rebase_local_dirty_record(rec.id, rec.version, rebased_ver); !rb) {
+                        return rb;
+                    }
+                } else if (rec.entity_type == model::EntityType::SshKey &&
+                           rec.deleted_at_ms.has_value() && !local_deleted_at_ms.has_value()) {
+                    // Do not let a remote tombstone delete a locally modified active SSH key.
+                    if (auto rb = rebase_local_dirty_record(rec.id, rec.version, rebased_ver); !rb) {
+                        return rb;
+                    }
+                } else if (rec.updated_at_ms >= local_updated_at_ms) {
+                    // Remote is newer or tied: adopt it so state converges.
+                    if (auto r = adopt_remote_record(rec); !r) return r;
+                } else {
+                    // Local edit is newer: rebase & re-encrypt it onto the remote version.
+                    if (auto rb = rebase_local_dirty_record(rec.id, rec.version, rebased_ver); !rb) {
+                        return rb;
+                    }
+                }
+                ++stats.conflicts;
+                return {};
+            }
+
+            // The incoming record is older than what we hold.
+            if (!from_bundle && rec.version < local_version &&
+                (local_base != rec.version || local_state != "dirty")) {
+                // The server is behind us (e.g. data merged from a backup that was never
+                // uploaded). Point base_version at the server's actual version so the next push
+                // is accepted instead of conflicting forever.
+                if (auto r = set_sync_meta(rec.id, rec.version, "dirty"); !r) return r;
+            }
             ++stats.skipped;
-        }
+            return {};
+        };
+
+        auto applied = apply_one();
         if (!plaintext->empty()) {
             sodium_memzero(plaintext->data(), plaintext->size());
+        }
+        if (!applied) {
+            return std::unexpected(applied.error());
         }
     }
 

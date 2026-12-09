@@ -1207,10 +1207,14 @@ void TerminalCanvasItem::pasteClipboard() {
     if (!tab_ || !tab_->screen() || !QGuiApplication::clipboard()) {
         return;
     }
-    const QString text = QGuiApplication::clipboard()->text();
+    QString text = QGuiApplication::clipboard()->text();
     if (text.isEmpty()) {
         return;
     }
+    // A terminal "Enter" is CR. Windows clipboard text uses CRLF, which would send two line
+    // breaks per line (blank lines in vim / heredocs), so normalise every newline to CR.
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\r"));
+    text.replace(QLatin1Char('\n'), QLatin1Char('\r'));
     scrollToBottom();
     const QByteArray u8 = text.toUtf8();
     const auto bytes = tab_->screen()->encode_paste(
