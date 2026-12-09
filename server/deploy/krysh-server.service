@@ -1,0 +1,21 @@
+[Unit]
+Description=Krysh Zero-Knowledge Sync Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=krysh
+Group=krysh
+StateDirectory=krysh-server
+Environment=KRYSH_LISTEN_ADDR=127.0.0.1:8080
+Environment=KRYSH_DATA_DIR=/var/lib/krysh-server
+Environment=KRYSH_ALLOW_REGISTER=false
+Environment=KRYSH_TRUSTED_PROXIES=127.0.0.1/32,::1/128
+EnvironmentFile=-/etc/krysh-server/env
+ExecStart=/usr/local/bin/krysh-server
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

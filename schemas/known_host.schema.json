@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryshKnownHostEntity",
+  "type": "object",
+  "required": ["schema_version", "host_pattern", "port", "algorithm", "fingerprint_sha256", "public_key_base64"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "host_pattern": { "type": "string", "minLength": 1 },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "algorithm": { "type": "string", "minLength": 1 },
+    "fingerprint_sha256": { "type": "string", "minLength": 1 },
+    "public_key_base64": { "type": "string", "minLength": 1 },
+    "trusted_at_ms": { "type": "integer" }
+  },
+  "additionalProperties": false
+}

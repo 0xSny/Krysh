@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryshOfflineVaultBundle",
+  "type": "object",
+  "required": ["bundle_version", "exported_at_ms", "vault_header", "records"],
+  "properties": {
+    "bundle_version": { "type": "integer", "const": 1 },
+    "exported_at_ms": { "type": "integer" },
+    "vault_header": { "type": "object" },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "vault_id",
+          "entity_type",
+          "schema_version",
+          "version",
+          "updated_at_ms",
+          "key_version",
+          "nonce_b64",
+          "ciphertext_b64"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "vault_id": { "type": "string" },
+          "entity_type": { "type": "string" },
+          "schema_version": { "type": "integer" },
+          "version": { "type": "integer" },
+          "updated_at_ms": { "type": "integer" },
+          "deleted_at_ms": { "type": ["integer", "null"] },
+          "key_version": { "type": "integer" },
+          "nonce_b64": { "type": "string" },
+          "ciphertext_b64": { "type": "string" }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

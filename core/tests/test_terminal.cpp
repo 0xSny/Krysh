@@ -1,0 +1,182 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "krysh/terminal/terminal_renderer.hpp"
+#include "krysh/terminal/terminal_screen.hpp"
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace {
+
+class MockRenderer final : public krysh::terminal::ITerminalRenderer {
+public:
+    void on_screen_damaged(std::span<const int> dirty_rows) override {
+        damaged_calls++;
+        last_dirty_rows.assign(dirty_rows.begin(), dirty_rows.end());
+    }
+    void on_scrollback_changed(int total_scrollback_lines) override {
+        last_scrollback_count = total_scrollback_lines;
+    }
+    void on_cursor_changed(const krysh::terminal::CursorState& cursor) override {
+        last_cursor = cursor;
+    }
+    void on_title_changed(std::string_view title) override {
+        last_title = std::string(title);
+    }
+    void on_bell() override { bell_count++; }
+    void request_full_repaint() override { full_repaint_count++; }
+
+    int damaged_calls = 0;
+    std::vector<int> last_dirty_rows;
+    int last_scrollback_count = 0;
+    krysh::terminal::CursorState last_cursor{};
+    std::string last_title;
+    int bell_count = 0;
+    int full_repaint_count = 0;
+};
+
+}  // namespace
+
+TEST_CASE("TerminalScreen handles ASCII, CJK wide chars, Emoji, and TrueColor SGR", "[terminal]") {
+    krysh::terminal::TerminalScreen screen(40, 10, 100);
+    MockRenderer renderer;
+    screen.set_renderer(&renderer);
+    (void)screen.take_dirty_rows();
+
+    // TrueColor RGB foreground + bold + CJK + ASCII
+    screen.feed("\x1b[1;38;2;20;120;240mHi中文🚀\x1b[0m");
+
+    REQUIRE(renderer.damaged_calls >= 1);
+    auto dirty = screen.take_dirty_rows();
+    REQUIRE(std::find(dirty.begin(), dirty.end(), 0) != dirty.end());
+    // Taking dirty rows clears them
+    REQUIRE(screen.take_dirty_rows().empty());
+
+    auto row0 = screen.snapshot_row(0);
+    REQUIRE(row0.cells.size() == 40);
+    REQUIRE(row0.cells[0].utf8 == "H");
+    REQUIRE(row0.cells[0].width == 1);
+    REQUIRE(row0.cells[0].attrs.bold);
+    REQUIRE(row0.cells[0].fg.kind == krysh::terminal::TerminalColor::Kind::Rgb);
+    REQUIRE(row0.cells[0].fg.r == 20);
+    REQUIRE(row0.cells[0].fg.g == 120);
+    REQUIRE(row0.cells[0].fg.b == 240);
+
+    // Wide CJK characters occupy 2 columns (width=2 followed by width=0)
+    REQUIRE(row0.cells[2].utf8 == "中");
+    REQUIRE(row0.cells[2].width == 2);
+    REQUIRE(row0.cells[3].width == 0);
+    REQUIRE(row0.cells[4].utf8 == "文");
+    REQUIRE(row0.cells[4].width == 2);
+    REQUIRE(row0.cells[5].width == 0);
+    REQUIRE(row0.cells[6].utf8 == "🚀");
+    REQUIRE(row0.cells[6].width == 2);
+    REQUIRE(row0.cells[7].width == 0);
+
+    REQUIRE(screen.extract_text(0, 0, 0, 10) == "Hi中文🚀");
+}
+
+TEST_CASE("TerminalScreen scrollback, title, altscreen, and DSR response", "[terminal]") {
+    krysh::terminal::TerminalScreen screen(20, 4, 50);
+    MockRenderer renderer;
+    std::string output_captured;
+    screen.set_renderer(&renderer);
+    screen.set_output_callback([&](std::span<const std::uint8_t> data) {
+        output_captured.append(reinterpret_cast<const char*>(data.data()), data.size());
+    });
+
+    // OSC 2 window title + bell
+    screen.feed("\x1b]2;prod-gateway\x07\x07");
+    REQUIRE(screen.title() == "prod-gateway");
+    REQUIRE(renderer.last_title == "prod-gateway");
+    REQUIRE(renderer.bell_count == 1);
+
+    // Emit 6 lines into a 4-row screen -> at least 2 lines pushed to scrollback
+    screen.feed("L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6");
+    REQUIRE(screen.scrollback_size() >= 2);
+    REQUIRE(renderer.last_scrollback_count == screen.scrollback_size());
+    REQUIRE(screen.snapshot_row(0, screen.scrollback_size()).cells[0].utf8 == "L");
+    REQUIRE(screen.snapshot_row(0, screen.scrollback_size()).cells[1].utf8 == "1");
+
+    // Device Status Report (DSR) triggers output callback
+    screen.feed("\x1b[6n");
+    REQUIRE(output_captured.find("\x1b[") != std::string::npos);
+
+    // AltScreen switch
+    screen.feed("\x1b[?1049h");
+    REQUIRE(screen.is_alt_screen());
+    screen.feed("\x1b[?1049l");
+    REQUIRE_FALSE(screen.is_alt_screen());
+}
+
+TEST_CASE("TerminalScreen encodes keys and bracketed paste", "[terminal]") {
+    krysh::terminal::TerminalScreen screen(80, 24);
+
+    auto up = screen.encode_key(krysh::terminal::KeyCode::Up, {});
+    REQUIRE(std::string(up.begin(), up.end()) == "\x1b[A");
+
+    auto ctrl_c = screen.encode_key(krysh::terminal::KeyCode::None, {.ctrl = true}, "c");
+    REQUIRE(ctrl_c.size() == 1);
+    REQUIRE(ctrl_c[0] == 0x03);
+
+    auto plain_paste = screen.encode_paste("echo hi");
+    REQUIRE(std::string(plain_paste.begin(), plain_paste.end()) == "echo hi");
+
+    screen.feed("\x1b[?2004h");
+    REQUIRE(screen.is_bracketed_paste());
+    auto bracketed = screen.encode_paste("echo hi");
+    REQUIRE(std::string(bracketed.begin(), bracketed.end()) == "\x1b[200~echo hi\x1b[201~");
+
+    // Split packet bracketed paste disable + same-packet enable/disable ordering
+    screen.feed("\x1b[?20");
+    screen.feed("04l");
+    REQUIRE_FALSE(screen.is_bracketed_paste());
+    screen.feed("\x1b[?2004h...\x1b[?2004l");
+    REQUIRE_FALSE(screen.is_bracketed_paste());
+}
+
+TEST_CASE("TerminalScreen clamps huge dimensions, prevents reentrant renderer deadlock, takes atomic snapshots, and sanitizes bracketed paste",
+          "[terminal]") {
+    // Huge dimensions must be safely clamped without integer overflow or crash
+    krysh::terminal::TerminalScreen screen(999999, 999999, 100);
+    REQUIRE(screen.cols() == 1000);
+    REQUIRE(screen.rows() == 500);
+    screen.resize(80, 24);
+    REQUIRE(screen.cols() == 80);
+    REQUIRE(screen.rows() == 24);
+
+    // Reentrant remove_renderer from inside callback must not deadlock
+    struct ReentrantRenderer final : krysh::terminal::ITerminalRenderer {
+        krysh::terminal::TerminalScreen* target = nullptr;
+        int calls = 0;
+        void on_screen_damaged(std::span<const int>) override {
+            ++calls;
+            target->remove_renderer(this);
+        }
+        void on_scrollback_changed(int) override {}
+        void on_cursor_changed(const krysh::terminal::CursorState&) override {}
+        void on_title_changed(std::string_view) override {}
+        void on_bell() override {}
+        void request_full_repaint() override {}
+    };
+    ReentrantRenderer rr;
+    rr.target = &screen;
+    screen.add_renderer(&rr);
+    screen.feed("hello");
+    REQUIRE(rr.calls == 1);
+
+    // Atomic snapshot consistency
+    auto snap = screen.snapshot(0);
+    REQUIRE(snap.cols == 80);
+    REQUIRE(snap.rows == 24);
+    REQUIRE(snap.lines.size() == 24);
+    REQUIRE(snap.lines[0].cells.size() == 80);
+    REQUIRE(snap.lines[0].cells[0].utf8 == "h");
+
+    // Bracketed paste sanitization strips embedded end-paste sequences
+    screen.feed("\x1b[?2004h");
+    auto pasted = screen.encode_paste("safe\x1b[201~;rm -rf /");
+    const std::string pasted_str(pasted.begin(), pasted.end());
+    REQUIRE(pasted_str == "\x1b[200~safe;rm -rf /\x1b[201~");
+}

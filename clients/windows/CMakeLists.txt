@@ -1,0 +1,98 @@
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 QuickDialogs2 QuickLayouts)
+
+qt_standard_project_setup(REQUIRES 6.8)
+
+qt_add_executable(krysh_windows WIN32
+  src/main.cpp
+  src/platform/windows_backdrop.hpp
+  src/platform/windows_backdrop.cpp
+  src/platform/dpapi_helper.hpp
+  src/platform/dpapi_helper.cpp
+  src/platform/conpty_session.hpp
+  src/platform/conpty_session.cpp
+  src/controller/vault_controller.hpp
+  src/controller/vault_controller.cpp
+  src/controller/sftp_controller.hpp
+  src/controller/sftp_controller.cpp
+  src/controller/port_forward_controller.hpp
+  src/controller/port_forward_controller.cpp
+  src/controller/cloud_sync_controller.hpp
+  src/controller/cloud_sync_controller.cpp
+  src/controller/remote_ops_controller.hpp
+  src/controller/remote_ops_controller.cpp
+  src/terminal/terminal_theme.hpp
+  src/terminal/terminal_tab.hpp
+  src/terminal/terminal_tab.cpp
+  src/terminal/terminal_canvas_item.hpp
+  src/terminal/terminal_canvas_item.cpp
+  src/terminal/session_manager.hpp
+  src/terminal/session_manager.cpp
+  krysh.rc
+)
+
+set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+
+qt_add_qml_module(krysh_windows
+  URI Krysh
+  VERSION 1.0
+  QML_FILES
+    qml/Theme.qml
+    qml/GlassCard.qml
+    qml/GlassButton.qml
+    qml/GlassTextField.qml
+    qml/GlassComboBox.qml
+    qml/VaultUnlockView.qml
+    qml/HostEditorDialog.qml
+    qml/KeyEditorDialog.qml
+    qml/KeyDeployDialog.qml
+    qml/SnippetEditorDialog.qml
+    qml/ScriptEditorDialog.qml
+    qml/ScriptRunDialog.qml
+    qml/PortForwardEditorDialog.qml
+    qml/CloudSyncDialog.qml
+    qml/SettingsDialog.qml
+    qml/QuickConnectDialog.qml
+    qml/HostKeyVerifyDialog.qml
+    qml/ConfirmDialog.qml
+    qml/SftpPanel.qml
+    qml/PortForwardPanel.qml
+    qml/Main.qml
+  RESOURCES
+    assets/krysh_logo.png
+    assets/krysh_app_icon.png
+    assets/liquid_glass_bg.png
+    assets/empty_terminal_art.png
+    assets/sftp_empty_art.png
+)
+
+target_compile_definitions(krysh_windows
+  PRIVATE
+    _WIN32_WINNT=0x0A00
+)
+
+target_include_directories(krysh_windows
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(krysh_windows
+  PRIVATE
+    krysh::core
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Network
+    Qt6::Qml
+    Qt6::Quick
+    Qt6::QuickControls2
+    Qt6::QuickDialogs2
+    Qt6::QuickLayouts
+    dwmapi
+    crypt32
+    user32
+)
+
+if(MSVC)
+  target_compile_options(krysh_windows PRIVATE
+    /utf-8 /W4 /permissive- /Zc:__cplusplus
+  )
+endif()

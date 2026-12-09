@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryshGroupEntity",
+  "type": "object",
+  "required": ["schema_version", "name"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "parent_group_id": { "type": ["string", "null"] },
+    "default_username": { "type": ["string", "null"] },
+    "default_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+    "default_ssh_key_id": { "type": ["string", "null"] },
+    "sort_order": { "type": "integer" }
+  },
+  "additionalProperties": false
+}

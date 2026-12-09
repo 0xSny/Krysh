@@ -1,0 +1,435 @@
+import Foundation
+import KryshCore
+
+enum KryshCoreError: LocalizedError {
+    case core(code: Int32, message: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .core(_, message):
+            return message
+        }
+    }
+}
+
+struct HostRecord: Identifiable, Codable, Hashable {
+    struct DataPayload: Codable, Hashable {
+        var schema_version: Int = 1
+        var label: String
+        var hostname: String
+        var port: Int
+        var username: String
+        var auth_method: String
+        var ssh_key_id: String?
+        var password: String?
+        var group_id: String?
+        var jump_host_id: String?
+        var tags: [String]?
+        var startup_command: String?
+        var notes: String?
+        var pinned: Bool = false
+    }
+    var id: String
+    var version: UInt64
+    var updated_at_ms: Int64
+    var sync_state: String
+    var data: DataPayload
+}
+
+struct SshKeySummary: Identifiable, Codable, Hashable {
+    var id: String
+    var version: UInt64
+    var label: String
+    var key_type: String
+    var has_passphrase: Bool
+}
+
+struct SnippetRecord: Identifiable, Codable, Hashable {
+    struct DataPayload: Codable, Hashable {
+        var schema_version: Int = 1
+        var label: String
+        var category: String
+        var command: String
+        var tags: [String]?
+    }
+    var id: String
+    var version: UInt64
+    var data: DataPayload
+}
+
+struct ScriptRecord: Identifiable, Codable, Hashable {
+    struct DataPayload: Codable, Hashable {
+        var schema_version: Int = 1
+        var label: String
+        var category: String
+        var language: String
+        var content: String
+        var description: String?
+        var tags: [String]?
+    }
+    var id: String
+    var version: UInt64
+    var data: DataPayload
+}
+
+struct KnownHostRecord: Identifiable, Codable, Hashable {
+    struct DataPayload: Codable, Hashable {
+        var schema_version: Int = 1
+        var host_pattern: String
+        var port: Int
+        var algorithm: String
+        var fingerprint_sha256: String
+        var public_key_base64: String
+        var trusted_at_ms: Int64?
+    }
+    var id: String
+    var data: DataPayload
+}
+
+struct ImportStatsResult {
+    var inserted: UInt64
+    var updated: UInt64
+    var skipped: UInt64
+    var conflicts: UInt64
+}
+
+final class KryshVaultHandle {
+    private var ptr: OpaquePointer?
+
+    static func initializeCrypto() throws {
+        let rc = krysh_init()
+        if rc != KRYSH_OK {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: "Crypto init failed")
+        }
+    }
+
+    static func create(dir: URL, password: String) throws -> (vault: KryshVaultHandle, recoveryKey: String) {
+        var outPtr: OpaquePointer?
+        var outRecovery: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outRecovery)
+            krysh_string_free(outErr)
+        }
+        let rc = krysh_vault_create(dir.path, password, 0, &outPtr, &outRecovery, &outErr)
+        guard rc == KRYSH_OK, let validPtr = outPtr else {
+            throw KryshCoreError.core(
+                code: Int32(rc.rawValue),
+                message: outErr.map { String(cString: $0) } ?? "Create vault failed"
+            )
+        }
+        let rk = outRecovery.map { String(cString: $0) } ?? ""
+        return (KryshVaultHandle(ptr: validPtr), rk)
+    }
+
+    static func open(dir: URL, password: String) throws -> KryshVaultHandle {
+        var outPtr: OpaquePointer?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_open(dir.path, password, &outPtr, &outErr)
+        guard rc == KRYSH_OK, let validPtr = outPtr else {
+            throw KryshCoreError.core(
+                code: Int32(rc.rawValue),
+                message: outErr.map { String(cString: $0) } ?? "Unlock failed"
+            )
+        }
+        return KryshVaultHandle(ptr: validPtr)
+    }
+
+    static func openWithRecovery(dir: URL, recoveryKey: String) throws -> KryshVaultHandle {
+        var outPtr: OpaquePointer?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_open_with_recovery(dir.path, recoveryKey, &outPtr, &outErr)
+        guard rc == KRYSH_OK, let validPtr = outPtr else {
+            throw KryshCoreError.core(
+                code: Int32(rc.rawValue),
+                message: outErr.map { String(cString: $0) } ?? "Recovery unlock failed"
+            )
+        }
+        return KryshVaultHandle(ptr: validPtr)
+    }
+
+    static func restoreFromHeader(dir: URL, headerJSON: String, password: String) throws -> KryshVaultHandle {
+        var outPtr: OpaquePointer?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_restore_from_header_json(dir.path, headerJSON, password, &outPtr, &outErr)
+        guard rc == KRYSH_OK, let validPtr = outPtr else {
+            throw KryshCoreError.core(
+                code: Int32(rc.rawValue),
+                message: outErr.map { String(cString: $0) } ?? "Restore failed"
+            )
+        }
+        return KryshVaultHandle(ptr: validPtr)
+    }
+
+    static func deriveSyncAuthHash(preloginJSON: String, password: String) throws -> (authHashHex: String, vaultId: String) {
+        var outAuthHash: UnsafeMutablePointer<CChar>?
+        var outVaultId: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outAuthHash)
+            krysh_string_free(outVaultId)
+            krysh_string_free(outErr)
+        }
+        let rc = krysh_derive_sync_auth_hash_from_prelogin_json(preloginJSON, password, &outAuthHash, &outVaultId, &outErr)
+        guard rc == KRYSH_OK, let authPtr = outAuthHash, let vidPtr = outVaultId else {
+            throw KryshCoreError.core(
+                code: Int32(rc.rawValue),
+                message: outErr.map { String(cString: $0) } ?? "Derive auth hash failed"
+            )
+        }
+        return (String(cString: authPtr), String(cString: vidPtr))
+    }
+
+    private init(ptr: OpaquePointer) {
+        self.ptr = ptr
+    }
+
+    deinit {
+        if let p = ptr {
+            krysh_vault_close(p)
+            ptr = nil
+        }
+    }
+
+    var rawPointer: OpaquePointer? { ptr }
+
+    var vaultId: String {
+        guard let p = ptr, let c = krysh_vault_id(p) else { return "" }
+        return String(cString: c)
+    }
+
+    var authHashHex: String {
+        guard let p = ptr, let c = krysh_vault_auth_hash_hex(p) else { return "" }
+        return String(cString: c)
+    }
+
+    func headerJSON() throws -> String {
+        guard let p = ptr else { throw KryshCoreError.core(code: -1, message: "Vault closed") }
+        var outJSON: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outJSON)
+            krysh_string_free(outErr)
+        }
+        let rc = krysh_vault_header_json(p, &outJSON, &outErr)
+        guard rc == KRYSH_OK, let jsonPtr = outJSON else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        return String(cString: jsonPtr)
+    }
+
+    func syncCursor() throws -> String {
+        guard let p = ptr else { return "0" }
+        var outCur: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outCur)
+            krysh_string_free(outErr)
+        }
+        let rc = krysh_vault_sync_cursor(p, &outCur, &outErr)
+        guard rc == KRYSH_OK else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        return outCur.map { String(cString: $0) } ?? "0"
+    }
+
+    func listHosts() throws -> [HostRecord] {
+        try fetchJSONArray { p, outJSON, outErr in
+            krysh_vault_list_hosts_json(p, 0, outJSON, outErr)
+        }
+    }
+
+    func putHost(_ payload: HostRecord.DataPayload, existingId: String? = nil) throws -> String {
+        let data = try JSONEncoder().encode(payload)
+        let jsonStr = String(decoding: data, as: UTF8.self)
+        return try putJSON(existingId: existingId) { p, idPtr, outId, outErr in
+            krysh_vault_put_host_json(p, jsonStr, idPtr, outId, outErr)
+        }
+    }
+
+    func listSshKeys() throws -> [SshKeySummary] {
+        try fetchJSONArray { p, outJSON, outErr in
+            krysh_vault_list_ssh_keys_json(p, 0, outJSON, outErr)
+        }
+    }
+
+    func putSshKey(label: String, keyType: String, privateKeyPem: String, passphrase: String?) throws -> String {
+        let obj: [String: Any?] = [
+            "schema_version": 1,
+            "label": label,
+            "key_type": keyType,
+            "private_key_pem": privateKeyPem,
+            "passphrase": (passphrase?.isEmpty == false) ? passphrase : nil,
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: obj.compactMapValues { $0 })
+        let jsonStr = String(decoding: jsonData, as: UTF8.self)
+        return try putJSON(existingId: nil) { p, idPtr, outId, outErr in
+            krysh_vault_put_ssh_key_json(p, jsonStr, idPtr, outId, outErr)
+        }
+    }
+
+    func listSnippets() throws -> [SnippetRecord] {
+        try fetchJSONArray { p, outJSON, outErr in
+            krysh_vault_list_snippets_json(p, 0, outJSON, outErr)
+        }
+    }
+
+    func putSnippet(_ payload: SnippetRecord.DataPayload, existingId: String? = nil) throws -> String {
+        let data = try JSONEncoder().encode(payload)
+        let jsonStr = String(decoding: data, as: UTF8.self)
+        return try putJSON(existingId: existingId) { p, idPtr, outId, outErr in
+            krysh_vault_put_snippet_json(p, jsonStr, idPtr, outId, outErr)
+        }
+    }
+
+    func listScripts() throws -> [ScriptRecord] {
+        try fetchJSONArray { p, outJSON, outErr in
+            krysh_vault_list_scripts_json(p, 0, outJSON, outErr)
+        }
+    }
+
+    func putScript(_ payload: ScriptRecord.DataPayload, existingId: String? = nil) throws -> String {
+        let data = try JSONEncoder().encode(payload)
+        let jsonStr = String(decoding: data, as: UTF8.self)
+        return try putJSON(existingId: existingId) { p, idPtr, outId, outErr in
+            krysh_vault_put_script_json(p, jsonStr, idPtr, outId, outErr)
+        }
+    }
+
+    func listKnownHosts() throws -> [KnownHostRecord] {
+        try fetchJSONArray { p, outJSON, outErr in
+            krysh_vault_list_known_hosts_json(p, 0, outJSON, outErr)
+        }
+    }
+
+    func trustHostKey(host: String, port: Int, algorithm: String, fingerprint: String, publicKeyB64: String) throws {
+        guard let p = ptr else { return }
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_trust_host_key(p, host, Int32(port), algorithm, fingerprint, publicKeyB64, &outErr)
+        if rc != KRYSH_OK {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+    }
+
+    func deleteEntity(id: String) throws {
+        guard let p = ptr else { return }
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_delete_entity(p, id, &outErr)
+        if rc != KRYSH_OK {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+    }
+
+    func exportBundleJSON() throws -> String {
+        guard let p = ptr else { throw KryshCoreError.core(code: -1, message: "Vault closed") }
+        var outJSON: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outJSON)
+            krysh_string_free(outErr)
+        }
+        let rc = krysh_vault_export_bundle_json(p, &outJSON, &outErr)
+        guard rc == KRYSH_OK, let jsonPtr = outJSON else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        return String(cString: jsonPtr)
+    }
+
+    func importBundleJSON(_ bundleJSON: String) throws -> ImportStatsResult {
+        guard let p = ptr else { throw KryshCoreError.core(code: -1, message: "Vault closed") }
+        var stats = krysh_import_stats_t()
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_import_bundle_json(p, bundleJSON, &stats, &outErr)
+        guard rc == KRYSH_OK else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        return ImportStatsResult(inserted: stats.inserted, updated: stats.updated, skipped: stats.skipped, conflicts: stats.conflicts)
+    }
+
+    func listDirtyRecordsJSON() throws -> String {
+        guard let p = ptr else { throw KryshCoreError.core(code: -1, message: "Vault closed") }
+        var outJSON: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outJSON)
+            krysh_string_free(outErr)
+        }
+        let rc = krysh_vault_list_dirty_records_json(p, &outJSON, &outErr)
+        guard rc == KRYSH_OK, let ptrStr = outJSON else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        return String(cString: ptrStr)
+    }
+
+    func applyRemoteRecordsJSON(_ recordsJSON: String) throws -> ImportStatsResult {
+        guard let p = ptr else { throw KryshCoreError.core(code: -1, message: "Vault closed") }
+        var stats = krysh_import_stats_t()
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_apply_remote_records_json(p, recordsJSON, &stats, &outErr)
+        guard rc == KRYSH_OK else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        return ImportStatsResult(inserted: stats.inserted, updated: stats.updated, skipped: stats.skipped, conflicts: stats.conflicts)
+    }
+
+    func markRecordsSynced(idVersions: [(id: String, version: UInt64)], cursor: String) throws {
+        guard let p = ptr else { return }
+        let payload: [[String: Any]] = idVersions.map { ["id": $0.id, "version": $0.version] }
+        let idsData = try JSONSerialization.data(withJSONObject: payload)
+        let idsStr = String(decoding: idsData, as: UTF8.self)
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer { krysh_string_free(outErr) }
+        let rc = krysh_vault_mark_records_synced(p, idsStr, cursor, &outErr)
+        if rc != KRYSH_OK {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+    }
+
+    private func fetchJSONArray<T: Decodable>(
+        _ call: (OpaquePointer, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> krysh_status_t
+    ) throws -> [T] {
+        guard let p = ptr else { throw KryshCoreError.core(code: -1, message: "Vault closed") }
+        var outJSON: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outJSON)
+            krysh_string_free(outErr)
+        }
+        let rc = call(p, &outJSON, &outErr)
+        guard rc == KRYSH_OK, let jsonPtr = outJSON else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        let data = Data(String(cString: jsonPtr).utf8)
+        return try JSONDecoder().decode([T].self, from: data)
+    }
+
+    private func putJSON(
+        existingId: String?,
+        _ call: (OpaquePointer, UnsafePointer<CChar>?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> krysh_status_t
+    ) throws -> String {
+        guard let p = ptr else { throw KryshCoreError.core(code: -1, message: "Vault closed") }
+        var outId: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        defer {
+            krysh_string_free(outId)
+            krysh_string_free(outErr)
+        }
+        let rc: krysh_status_t
+        if let existingId {
+            rc = existingId.withCString { idPtr in call(p, idPtr, &outId, &outErr) }
+        } else {
+            rc = call(p, nil, &outId, &outErr)
+        }
+        guard rc == KRYSH_OK, let idPtr = outId else {
+            throw KryshCoreError.core(code: Int32(rc.rawValue), message: outErr.map { String(cString: $0) } ?? "Error")
+        }
+        return String(cString: idPtr)
+    }
+}

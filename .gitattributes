@@ -1,0 +1,18 @@
+* text=auto eol=lf
+
+*.c     text diff=cpp eol=lf
+*.cc    text diff=cpp eol=lf
+*.cpp   text diff=cpp eol=lf
+*.h     text diff=cpp eol=lf
+*.hpp   text diff=cpp eol=lf
+*.qml   text eol=lf
+*.swift text eol=lf
+*.go    text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf

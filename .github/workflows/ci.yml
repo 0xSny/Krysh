@@ -1,0 +1,47 @@
+name: Krysh CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  go-server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: go test -race -v ./...
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/krysh-server ./cmd/krysh-server
+
+  core-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure & Build krysh-core
+        shell: pwsh
+        run: |
+          $env:VCPKG_ROOT = "C:\vcpkg"
+          cmake --preset windows-msvc-debug
+          cmake --build --preset windows-msvc-debug
+          ctest --preset windows-msvc-debug --output-on-failure
+
+  ios-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools & build XCFramework
+        run: |
+          brew install cmake ninja xcodegen
+          git clone https://github.com/microsoft/vcpkg.git ~/vcpkg
+          ~/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          VCPKG_ROOT=~/vcpkg ./clients/ios/scripts/build_xcframework.sh
+          cd clients/ios && xcodegen generate
+          xcodebuild -project Krysh.xcodeproj -scheme Krysh -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build

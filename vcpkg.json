@@ -1,0 +1,21 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "krysh",
+  "version-semver": "0.1.0",
+  "builtin-baseline": "fc480a994707ac103861b3628c9fcd26b1cf8c81",
+  "dependencies": [
+    "libsodium",
+    "openssl",
+    "sqlcipher",
+    "libssh2",
+    "nlohmann-json"
+  ],
+  "features": {
+    "tests": {
+      "description": "Unit tests using Catch2",
+      "dependencies": [
+        "catch2"
+      ]
+    }
+  }
+}

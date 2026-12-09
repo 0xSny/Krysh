@@ -1,0 +1,41 @@
+# Build & CMake
+build/
+out/
+cmake-build-*/
+vcpkg_installed/
+.cache/
+
+# Visual Studio / MSVC
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.pdb
+*.ilk
+*.obj
+*.idb
+*.tlog
+
+# Xcode / iOS
+DerivedData/
+*.xcarchive
+*.ipa
+xcuserdata/
+.DS_Store
+
+# Go / Server
+server/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+
+# Local test artifacts / Vault files
+*.kryshvault
+*.db
+*.db-wal
+*.db-shm
+vault.header.json

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryshSshKeyEntity",
+  "type": "object",
+  "required": ["schema_version", "label", "key_type", "private_key_pem"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "label": { "type": "string", "minLength": 1 },
+    "key_type": { "type": "string", "enum": ["ed25519", "ecdsa", "rsa", "unknown"] },
+    "private_key_pem": { "type": "string", "minLength": 1 },
+    "public_key_openssh": { "type": ["string", "null"] },
+    "passphrase": { "type": ["string", "null"] },
+    "fingerprint_sha256": { "type": ["string", "null"] }
+  },
+  "additionalProperties": false
+}

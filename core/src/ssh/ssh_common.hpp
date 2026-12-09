@@ -1,0 +1,243 @@
+#pragma once
+
+#include "krysh/core/error.hpp"
+#include "krysh/ssh/ssh_session.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <libssh2.h>
+#include <mutex>
+#include <sodium.h>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
+#else
+  #include <arpa/inet.h>
+  #include <cerrno>
+  #include <fcntl.h>
+  #include <netdb.h>
+  #include <netinet/in.h>
+  #include <netinet/tcp.h>
+  #include <poll.h>
+  #include <sys/socket.h>
+  #include <unistd.h>
+#endif
+
+namespace krysh::ssh::detail {
+
+#ifdef _WIN32
+using SocketHandle = SOCKET;
+inline constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+inline void close_socket(SocketHandle s) {
+    if (s != kInvalidSocket) {
+        closesocket(s);
+    }
+}
+inline bool set_nonblocking(SocketHandle s, bool nonblock) {
+    u_long mode = nonblock ? 1UL : 0UL;
+    return ioctlsocket(s, FIONBIO, &mode) == 0;
+}
+inline bool is_would_block() {
+    const int err = WSAGetLastError();
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+}
+inline int poll_socket_writable(SocketHandle s, int timeout_ms) {
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = POLLWRNORM;
+    const int rc = WSAPoll(&pfd, 1, timeout_ms);
+    if (rc <= 0) return rc;
+    return (pfd.revents & (POLLWRNORM | POLLERR | POLLHUP)) ? 1 : 0;
+}
+inline void poll_socket_readable(SocketHandle s, int timeout_ms) {
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = POLLRDNORM;
+    WSAPoll(&pfd, 1, timeout_ms);
+}
+#else
+using SocketHandle = int;
+inline constexpr SocketHandle kInvalidSocket = -1;
+inline void close_socket(SocketHandle s) {
+    if (s != kInvalidSocket) {
+        ::close(s);
+    }
+}
+inline bool set_nonblocking(SocketHandle s, bool nonblock) {
+    const int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(s, F_SETFL, nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == 0;
+}
+inline bool is_would_block() {
+    return errno == EINPROGRESS || errno == EWOULDBLOCK || errno == EAGAIN;
+}
+inline int poll_socket_writable(SocketHandle s, int timeout_ms) {
+    struct pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = POLLOUT;
+    const int rc = ::poll(&pfd, 1, timeout_ms);
+    if (rc <= 0) return rc;
+    return (pfd.revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) ? 1 : 0;
+}
+inline void poll_socket_readable(SocketHandle s, int timeout_ms) {
+    struct pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = POLLIN;
+    ::poll(&pfd, 1, timeout_ms);
+}
+#endif
+
+inline bool ensure_libssh2_initialized() {
+    static std::once_flag init_once;
+    static bool init_ok = false;
+    std::call_once(init_once, []() {
+#ifdef _WIN32
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            init_ok = false;
+            return;
+        }
+#endif
+        init_ok = (libssh2_init(0) == 0);
+    });
+    return init_ok;
+}
+
+inline std::string hostkey_type_name(int type) {
+    switch (type) {
+        case LIBSSH2_HOSTKEY_TYPE_ED25519: return "ssh-ed25519";
+        case LIBSSH2_HOSTKEY_TYPE_ECDSA_256: return "ecdsa-sha2-nistp256";
+        case LIBSSH2_HOSTKEY_TYPE_ECDSA_384: return "ecdsa-sha2-nistp384";
+        case LIBSSH2_HOSTKEY_TYPE_ECDSA_521: return "ecdsa-sha2-nistp521";
+        case LIBSSH2_HOSTKEY_TYPE_RSA: return "ssh-rsa";
+        case LIBSSH2_HOSTKEY_TYPE_DSS: return "ssh-dss";
+        default: return "unknown";
+    }
+}
+
+inline void wipe_secret_string(std::string& s) {
+    if (!s.empty()) {
+        sodium_memzero(s.data(), s.size());
+        s.clear();
+    }
+}
+
+inline void wipe_connect_config_secrets(SshConnectConfig& cfg) {
+    wipe_secret_string(cfg.password);
+    wipe_secret_string(cfg.private_key_pem);
+    wipe_secret_string(cfg.passphrase);
+    for (auto& hop : cfg.jump_hosts) {
+        wipe_secret_string(hop.password);
+        wipe_secret_string(hop.private_key_pem);
+        wipe_secret_string(hop.passphrase);
+    }
+}
+
+inline Result<SocketHandle> connect_tcp_interruptible(const std::string& host,
+                                                      std::uint16_t port,
+                                                      int timeout_ms,
+                                                      const std::atomic<bool>* stop_requested) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    const std::string port_str = std::to_string(port);
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+        return std::unexpected(
+            Error::make(ErrorCode::NetworkFailed, "Failed to resolve host: " + host));
+    }
+
+    SocketHandle sock = kInvalidSocket;
+    std::string last_err = "Unable to connect to " + host + ":" + port_str;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds((std::max)(500, timeout_ms));
+
+    for (struct addrinfo* p = res; p != nullptr && !(stop_requested && stop_requested->load());
+         p = p->ai_next) {
+        SocketHandle candidate = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (candidate == kInvalidSocket) continue;
+        int nodelay = 1;
+        setsockopt(candidate, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+                   sizeof(nodelay));
+
+        if (!set_nonblocking(candidate, true)) {
+            close_socket(candidate);
+            continue;
+        }
+
+        const int rc = ::connect(candidate, p->ai_addr, static_cast<int>(p->ai_addrlen));
+        if (rc == 0) {
+            set_nonblocking(candidate, false);
+            sock = candidate;
+            break;
+        }
+        if (!is_would_block()) {
+            close_socket(candidate);
+            continue;
+        }
+
+        while (!(stop_requested && stop_requested->load())) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                last_err = "Connection timed out";
+                break;
+            }
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            const int slice_ms = static_cast<int>(std::min<long long>(rem, 50));
+            const int pr = poll_socket_writable(candidate, slice_ms);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t len = sizeof(so_err);
+                getsockopt(candidate, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len);
+                if (so_err == 0) {
+                    set_nonblocking(candidate, false);
+                    sock = candidate;
+                }
+                break;
+            }
+            if (pr < 0) {
+                break;
+            }
+        }
+        if (sock != kInvalidSocket) break;
+        close_socket(candidate);
+    }
+
+    freeaddrinfo(res);
+    if (sock == kInvalidSocket) {
+        return std::unexpected(Error::make(ErrorCode::NetworkFailed, std::move(last_err)));
+    }
+    return sock;
+}
+
+inline void close_channel_nonblocking(LIBSSH2_SESSION* session, LIBSSH2_CHANNEL* ch) {
+    if (!ch) return;
+    if (session) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        while (libssh2_channel_send_eof(ch) == LIBSSH2_ERROR_EAGAIN &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        while (libssh2_channel_close(ch) == LIBSSH2_ERROR_EAGAIN &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    libssh2_channel_free(ch);
+}
+
+}  // namespace krysh::ssh::detail

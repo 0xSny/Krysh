@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KryshHostEntity",
+  "type": "object",
+  "required": ["schema_version", "label", "hostname", "port", "username", "auth_method"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "label": { "type": "string", "minLength": 1 },
+    "hostname": { "type": "string", "minLength": 1 },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "username": { "type": "string" },
+    "auth_method": { "type": "string", "enum": ["password", "public_key", "keyboard_interactive", "agent"] },
+    "ssh_key_id": { "type": ["string", "null"] },
+    "password": { "type": ["string", "null"] },
+    "group_id": { "type": ["string", "null"] },
+    "jump_host_id": { "type": ["string", "null"] },
+    "tags": { "type": "array", "items": { "type": "string" } },
+    "startup_command": { "type": ["string", "null"] },
+    "notes": { "type": ["string", "null"] },
+    "pinned": { "type": "boolean" }
+  },
+  "additionalProperties": false
+}

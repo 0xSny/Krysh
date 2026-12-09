@@ -1,0 +1,101 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-msvc-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl.exe",
+        "CMAKE_CXX_COMPILER": "cl.exe",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md",
+        "VCPKG_MANIFEST_FEATURES": "tests",
+        "KRYSH_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-msvc-debug",
+      "displayName": "Windows MSVC Debug (x64 static-md)",
+      "inherits": "windows-msvc-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreadedDebugDLL"
+      }
+    },
+    {
+      "name": "windows-msvc-release",
+      "displayName": "Windows MSVC Release (x64 static-md)",
+      "inherits": "windows-msvc-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreadedDLL"
+      }
+    },
+    {
+      "name": "windows-msvc-app-debug",
+      "displayName": "Windows MSVC + Qt6 App Debug",
+      "inherits": "windows-msvc-debug",
+      "cacheVariables": {
+        "KRYSH_BUILD_WINDOWS_CLIENT": "ON",
+        "CMAKE_PREFIX_PATH": "$env{QT6_DIR}"
+      }
+    },
+    {
+      "name": "windows-msvc-app-release",
+      "displayName": "Windows MSVC + Qt6 App Release",
+      "inherits": "windows-msvc-release",
+      "cacheVariables": {
+        "KRYSH_BUILD_WINDOWS_CLIENT": "ON",
+        "CMAKE_PREFIX_PATH": "$env{QT6_DIR}"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-msvc-debug",
+      "configurePreset": "windows-msvc-debug"
+    },
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc-release"
+    },
+    {
+      "name": "windows-msvc-app-debug",
+      "configurePreset": "windows-msvc-app-debug"
+    },
+    {
+      "name": "windows-msvc-app-release",
+      "configurePreset": "windows-msvc-app-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-msvc-debug",
+      "configurePreset": "windows-msvc-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-msvc-app-debug",
+      "configurePreset": "windows-msvc-app-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
