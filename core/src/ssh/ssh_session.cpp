@@ -19,7 +19,6 @@ using detail::SocketHandle;
 using detail::kInvalidSocket;
 using detail::close_socket;
 using detail::hostkey_type_name;
-using detail::poll_socket_readable;
 
 void wipe_config_secrets(SshConnectConfig& cfg) {
     detail::wipe_connect_config_secrets(cfg);
@@ -352,68 +351,68 @@ void SshSession::worker_main(SshConnectConfig config, SshCallbacks callbacks) {
 
     std::array<char, 16384> rx_buf{};
     auto last_keepalive = std::chrono::steady_clock::now();
+    // libssh2 keeps at most one half-sent packet per session and answers every *other* outbound
+    // call with EAGAIN until the call that produced it is repeated. So a write or PTY resize that
+    // hit EAGAIN must be resumed before anything else is sent; starting a different one first
+    // wedges the session (input and resizes stuck forever) while the socket stays healthy.
+    std::vector<std::uint8_t> out_chunk;
+    std::size_t out_sent = 0;
     std::optional<std::pair<int, int>> in_flight_resize;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         bool did_work = false;
 
-        // 1. Handle pending PTY resize (keep in_flight_resize dedicated until EAGAIN finishes)
-        if (!in_flight_resize.has_value()) {
-            std::lock_guard lock(tx_mutex_);
-            if (pending_resize_.has_value()) {
-                in_flight_resize = pending_resize_;
-                pending_resize_.reset();
-            }
-        }
-        if (in_flight_resize.has_value()) {
-            const int rrc = libssh2_channel_request_pty_size(
-                channel, in_flight_resize->first, in_flight_resize->second);
-            if (rrc == 0) {
-                in_flight_resize.reset();
-                did_work = true;
-            } else if (rrc != LIBSSH2_ERROR_EAGAIN) {
-                in_flight_resize.reset();
-            }
-        }
-
-        // 2. Drain outbound stdin queue (avoid interleaving while pty_size is EAGAIN)
-        while (!in_flight_resize.has_value() && !stop_requested_.load(std::memory_order_acquire)) {
-            std::vector<std::uint8_t> chunk;
-            {
+        // 1. Outbound: finish what is in flight, then take the next resize or stdin chunk.
+        bool outbound_blocked = false;
+        while (!outbound_blocked && !stop_requested_.load(std::memory_order_acquire)) {
+            if (out_chunk.empty() && !in_flight_resize.has_value()) {
                 std::lock_guard lock(tx_mutex_);
-                if (tx_queue_.empty()) {
+                if (pending_resize_.has_value()) {
+                    in_flight_resize = pending_resize_;
+                    pending_resize_.reset();
+                } else if (!tx_queue_.empty()) {
+                    out_chunk = std::move(tx_queue_.front());
+                    tx_queue_.pop_front();
+                    out_sent = 0;
+                } else {
                     break;
                 }
-                chunk = std::move(tx_queue_.front());
-                tx_queue_.pop_front();
             }
 
-            std::size_t sent = 0;
-            while (sent < chunk.size()) {
-                const ssize_t wrc = libssh2_channel_write(
-                    channel, reinterpret_cast<const char*>(chunk.data() + sent),
-                    chunk.size() - sent);
-                if (wrc > 0) {
-                    sent += static_cast<std::size_t>(wrc);
-                    did_work = true;
-                } else if (wrc == LIBSSH2_ERROR_EAGAIN) {
-                    // Re-queue unsent remainder at front and break until next iteration
-                    std::vector<std::uint8_t> rem(chunk.begin() + static_cast<std::ptrdiff_t>(sent),
-                                                  chunk.end());
-                    std::lock_guard lock(tx_mutex_);
-                    tx_queue_.push_front(std::move(rem));
-                    break;
+            if (in_flight_resize.has_value()) {
+                const int rrc = libssh2_channel_request_pty_size(
+                    channel, in_flight_resize->first, in_flight_resize->second);
+                if (rrc == LIBSSH2_ERROR_EAGAIN) {
+                    outbound_blocked = true;
                 } else {
-                    fail_with(Error::make(ErrorCode::SshChannelFailed, "SSH channel write failed"));
-                    return;
+                    // A refused resize is cosmetic; never worth dropping the session over.
+                    in_flight_resize.reset();
+                    did_work = true;
                 }
+                continue;
             }
-            if (sent < chunk.size()) {
-                break;
+
+            const ssize_t wrc = libssh2_channel_write(
+                channel, reinterpret_cast<const char*>(out_chunk.data() + out_sent),
+                out_chunk.size() - out_sent);
+            if (wrc > 0) {
+                out_sent += static_cast<std::size_t>(wrc);
+                did_work = true;
+                if (out_sent >= out_chunk.size()) {
+                    out_chunk.clear();
+                    out_sent = 0;
+                }
+            } else if (wrc == LIBSSH2_ERROR_EAGAIN || wrc == 0) {
+                // 0 means the server's receive window is full (remote program not reading
+                // stdin yet, e.g. a big paste): wait for a window adjust, it is not an error.
+                outbound_blocked = true;
+            } else {
+                fail_with(Error::make(ErrorCode::SshChannelFailed, "SSH channel write failed"));
+                return;
             }
         }
 
-        // 3. Read stdout and stderr
+        // 2. Read stdout and stderr
         for (int stream_id : {0, SSH_EXTENDED_DATA_STDERR}) {
             while (!stop_requested_.load(std::memory_order_acquire)) {
                 const ssize_t rrc =
@@ -438,10 +437,13 @@ void SshSession::worker_main(SshConnectConfig config, SshCallbacks callbacks) {
             break;
         }
 
-        // 4. Periodic keepalive
-        if (config.keepalive_interval_sec > 0) {
+        // 3. Periodic keepalive. Only with nothing in flight and room in the socket buffer: a
+        // keepalive that got stuck half-sent would itself block all input until the next one.
+        if (config.keepalive_interval_sec > 0 && out_chunk.empty() &&
+            !in_flight_resize.has_value()) {
             const auto now = std::chrono::steady_clock::now();
-            if (now - last_keepalive >= std::chrono::seconds(config.keepalive_interval_sec)) {
+            if (now - last_keepalive >= std::chrono::seconds(config.keepalive_interval_sec) &&
+                detail::poll_socket_writable(sock, 0) > 0) {
                 int seconds_to_next = 0;
                 const int ka_rc = libssh2_keepalive_send(session, &seconds_to_next);
                 if (ka_rc < 0 && ka_rc != LIBSSH2_ERROR_EAGAIN) {
@@ -453,7 +455,9 @@ void SshSession::worker_main(SshConnectConfig config, SshCallbacks callbacks) {
         }
 
         if (!did_work) {
-            poll_socket_readable(sock, 10);
+            const bool want_write =
+                (libssh2_session_block_directions(session) & LIBSSH2_SESSION_BLOCK_OUTBOUND) != 0;
+            detail::wait_socket(sock, want_write, 10);
         }
     }
 

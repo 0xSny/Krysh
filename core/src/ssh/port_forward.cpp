@@ -746,7 +746,11 @@ void PortForwardTunnel::forward_loop(Impl* impl,
         active_connections_.store(static_cast<std::uint32_t>(conns.size()),
                                   std::memory_order_release);
 
-        if (now - last_keepalive >= std::chrono::seconds(15)) {
+        // Only when the socket has room: a keepalive stuck half-sent would make libssh2 refuse
+        // every channel write (EAGAIN) until the next keepalive, stalling all tunneled traffic.
+        if (now - last_keepalive >= std::chrono::seconds(15) &&
+            (impl->ssh_sock == kInvalidSocket ||
+             detail::poll_socket_writable(impl->ssh_sock, 0) > 0)) {
             int seconds_to_next = 0;
             const int ka_rc = libssh2_keepalive_send(impl->session, &seconds_to_next);
             if (ka_rc < 0 && ka_rc != LIBSSH2_ERROR_EAGAIN) {

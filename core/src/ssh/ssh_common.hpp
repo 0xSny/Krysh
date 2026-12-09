@@ -66,6 +66,13 @@ inline void poll_socket_readable(SocketHandle s, int timeout_ms) {
     pfd.events = POLLRDNORM;
     WSAPoll(&pfd, 1, timeout_ms);
 }
+/// Sleeps until the socket is readable (or also writable when want_write), or timeout_ms passes.
+inline void wait_socket(SocketHandle s, bool want_write, int timeout_ms) {
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = static_cast<SHORT>(POLLRDNORM | (want_write ? POLLWRNORM : 0));
+    WSAPoll(&pfd, 1, timeout_ms);
+}
 #else
 using SocketHandle = int;
 inline constexpr SocketHandle kInvalidSocket = -1;
@@ -94,6 +101,12 @@ inline void poll_socket_readable(SocketHandle s, int timeout_ms) {
     struct pollfd pfd{};
     pfd.fd = s;
     pfd.events = POLLIN;
+    ::poll(&pfd, 1, timeout_ms);
+}
+inline void wait_socket(SocketHandle s, bool want_write, int timeout_ms) {
+    struct pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = static_cast<short>(POLLIN | (want_write ? POLLOUT : 0));
     ::poll(&pfd, 1, timeout_ms);
 }
 #endif
@@ -144,32 +157,39 @@ inline void wipe_connect_config_secrets(SshConnectConfig& cfg) {
     }
 }
 
-/// Makes a silently dead peer (Wi-Fi switch, sleep, NAT drop) surface as a socket error within
-/// ~half a minute instead of the OS default of minutes: TCP keepalive probes while idle, and a cap
-/// on retransmission time while SSH keepalives / user input are unacknowledged.
+/// How long the peer may stay unreachable before the socket errors out. A truly dead peer (Wi-Fi
+/// switch, sleep, NAT drop) surfaces within this instead of the OS default of many minutes, while
+/// ordinary blips (Wi-Fi roaming, VPN re-handshake, a burst of loss on a long-haul link) are
+/// ridden out. 30 s proved too tight: with SSH keepalives always unacknowledged during an outage,
+/// five lost retransmissions on a lossy link were enough to kill a healthy session.
+inline constexpr int kDeadPeerTimeoutSec = 60;
+
+/// TCP keepalive probes while idle, and a cap on retransmission time while SSH keepalives / user
+/// input are unacknowledged; both bounded by kDeadPeerTimeoutSec.
 inline void apply_dead_peer_detection(SocketHandle s) {
     int on = 1;
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof(on));
+    // idle 30 s, then 3 probes 10 s apart = 60 s. Probes also keep NAT mappings warm.
 #if defined(TCP_KEEPIDLE)
-    int idle = 20;
+    int idle = 30;
     setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, reinterpret_cast<const char*>(&idle), sizeof(idle));
 #elif defined(TCP_KEEPALIVE)
-    int idle = 20;
+    int idle = 30;
     setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, reinterpret_cast<const char*>(&idle), sizeof(idle));
 #endif
 #if defined(TCP_KEEPINTVL)
-    int intvl = 5;
+    int intvl = 10;
     setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, reinterpret_cast<const char*>(&intvl), sizeof(intvl));
 #endif
 #if defined(TCP_KEEPCNT)
-    int cnt = 4;
+    int cnt = 3;
     setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, reinterpret_cast<const char*>(&cnt), sizeof(cnt));
 #endif
 #if defined(_WIN32) && defined(TCP_MAXRT)
-    int maxrt = 30;  // seconds
+    int maxrt = kDeadPeerTimeoutSec;  // seconds
     setsockopt(s, IPPROTO_TCP, TCP_MAXRT, reinterpret_cast<const char*>(&maxrt), sizeof(maxrt));
 #elif defined(TCP_USER_TIMEOUT)
-    unsigned int user_timeout_ms = 30000;
+    unsigned int user_timeout_ms = kDeadPeerTimeoutSec * 1000;
     setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, reinterpret_cast<const char*>(&user_timeout_ms),
                sizeof(user_timeout_ms));
 #endif
