@@ -12,6 +12,7 @@ qt_add_executable(krysh_windows WIN32
   src/platform/conpty_session.cpp
   src/controller/vault_controller.hpp
   src/controller/vault_controller.cpp
+  src/controller/vault_ssh_import.cpp
   src/controller/sftp_controller.hpp
   src/controller/sftp_controller.cpp
   src/controller/port_forward_controller.hpp
@@ -55,6 +56,10 @@ qt_add_qml_module(krysh_windows
     qml/HostKeyVerifyDialog.qml
     qml/ConfirmDialog.qml
     qml/SftpPanel.qml
+    qml/SftpFilePane.qml
+    qml/GlassMenu.qml
+    qml/GlassMenuItem.qml
+    qml/GlassMenuSeparator.qml
     qml/PortForwardPanel.qml
     qml/Main.qml
   RESOURCES

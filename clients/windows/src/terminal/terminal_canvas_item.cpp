@@ -1,6 +1,9 @@
 #include "terminal/terminal_canvas_item.hpp"
 #include "terminal/session_manager.hpp"
 
+#include <QDesktopServices>
+#include <QRegularExpression>
+#include <QUrl>
 #include <QClipboard>
 #include <QFontDatabase>
 #include <QFontMetricsF>
@@ -15,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 namespace krysh::win {
@@ -94,6 +98,7 @@ TerminalCanvasItem::TerminalCanvasItem(QQuickItem* parent) : QQuickPaintedItem(p
     setFlag(ItemHasContents, true);
     setFlag(ItemAcceptsInputMethod, true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
+    setAcceptHoverEvents(true);
     setFocus(true);
 
     rebuildFonts();
@@ -102,6 +107,11 @@ TerminalCanvasItem::TerminalCanvasItem(QQuickItem* parent) : QQuickPaintedItem(p
     flush_timer_.setSingleShot(true);
     flush_timer_.setInterval(8);
     connect(&flush_timer_, &QTimer::timeout, this, &TerminalCanvasItem::flushDirtyRows);
+
+    // New output can add or shift matches; refresh lazily instead of on every damaged row.
+    search_refresh_timer_.setSingleShot(true);
+    search_refresh_timer_.setInterval(250);
+    connect(&search_refresh_timer_, &QTimer::timeout, this, [this]() { recomputeSearch(true); });
 }
 
 TerminalCanvasItem::~TerminalCanvasItem() {
@@ -121,6 +131,8 @@ void TerminalCanvasItem::setTab(QObject* tabObj) {
     tab_ = nextTab;
     scroll_offset_ = 0;
     has_selection_ = false;
+    matches_.clear();
+    current_match_ = -1;
     preedit_text_.clear();
     {
         std::lock_guard lock(pending_dirty_mutex_);
@@ -136,6 +148,9 @@ void TerminalCanvasItem::setTab(QObject* tabObj) {
     update();
     emit tabChanged();
     emit scrollChanged();
+    if (!search_query_.isEmpty()) {
+        recomputeSearch(false);
+    }
 }
 
 QObject* TerminalCanvasItem::sessionManager() const noexcept {
@@ -272,6 +287,9 @@ void TerminalCanvasItem::renderRowsToBackbuffer(const std::vector<int>& rows) {
 
     auto* screen = tab_->screen();
     const auto snap = screen->snapshot(scroll_offset_);
+    std::vector<std::uint8_t> match_state;
+    const QColor hitColor = theme_.isLight ? QColor(245, 190, 40, 120) : QColor(230, 180, 60, 110);
+    const QColor currentHitColor = theme_.isLight ? QColor(240, 128, 30, 190) : QColor(255, 150, 50, 190);
     const int sb_count = snap.scrollback;
     const int clamped_offset = std::clamp(scroll_offset_, 0, sb_count);
 
@@ -286,6 +304,22 @@ void TerminalCanvasItem::renderRowsToBackbuffer(const std::vector<int>& rows) {
         const terminal::TerminalLine& line = snap.lines[static_cast<std::size_t>(r)];
         const int logicalLine = sb_count - clamped_offset + r;
         const int maxCols = std::min<int>(grid_cols_, static_cast<int>(line.cells.size()));
+
+        // 0 = none, 1 = search hit, 2 = current search hit
+        match_state.assign(static_cast<std::size_t>(std::max(0, maxCols)), 0);
+        if (!matches_.empty()) {
+            auto it = std::lower_bound(
+                matches_.begin(), matches_.end(), logicalLine,
+                [](const terminal::TerminalScreen::SearchMatch& m, int ln) { return m.line < ln; });
+            for (; it != matches_.end() && it->line == logicalLine; ++it) {
+                const bool isCurrent =
+                    current_match_ >= 0 && (it - matches_.begin()) == current_match_;
+                for (int c = std::max(0, it->start_col); c < std::min(maxCols, it->end_col); ++c) {
+                    auto& st = match_state[static_cast<std::size_t>(c)];
+                    st = std::max<std::uint8_t>(st, isCurrent ? 2 : 1);
+                }
+            }
+        }
 
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         const QFont* activeFont = nullptr;
@@ -315,6 +349,9 @@ void TerminalCanvasItem::renderRowsToBackbuffer(const std::vector<int>& rows) {
             if (bg.alpha() > 0) {
                 p.fillRect(QRectF(x, y, spanW, cell_h_), bg);
             }
+            if (const auto st = match_state[static_cast<std::size_t>(c)]; st != 0) {
+                p.fillRect(QRectF(x, y, spanW, cell_h_), st == 2 ? currentHitColor : hitColor);
+            }
             if (isCellSelected(logicalLine, c)) {
                 p.fillRect(QRectF(x, y, spanW, cell_h_), theme_.selection);
             }
@@ -337,7 +374,14 @@ void TerminalCanvasItem::renderRowsToBackbuffer(const std::vector<int>& rows) {
                            QString::fromUtf8(cell.utf8.data(),
                                              static_cast<qsizetype>(cell.utf8.size())));
             }
-            if (cell.attrs.underline) {
+            bool inLink = false;
+            for (const auto& seg : hover_link_segs_) {
+                if (seg.line == logicalLine && c >= seg.start_col && c < seg.end_col) {
+                    inLink = true;
+                    break;
+                }
+            }
+            if (cell.attrs.underline || inLink) {
                 p.fillRect(QRectF(x, y + baseline_ + 1.0, spanW, 1.0), fg);
             }
             if (cell.attrs.strike) {
@@ -445,6 +489,9 @@ void TerminalCanvasItem::flushDirtyRows() {
     if (!tab_ || !tab_->screen()) {
         return;
     }
+    if (!search_query_.isEmpty() && !search_refresh_timer_.isActive()) {
+        search_refresh_timer_.start();
+    }
     std::vector<int> dirty;
     {
         std::lock_guard lock(pending_dirty_mutex_);
@@ -470,6 +517,102 @@ void TerminalCanvasItem::on_screen_damaged(std::span<const int> dirty_rows) {
         pending_dirty_rows_.insert(pending_dirty_rows_.end(), dirty_rows.begin(), dirty_rows.end());
     }
     scheduleFlush();
+}
+
+void TerminalCanvasItem::setSearch(const QString& query, bool caseSensitive) {
+    const bool changed = query != search_query_ || caseSensitive != search_case_sensitive_;
+    search_query_ = query;
+    search_case_sensitive_ = caseSensitive;
+    if (changed) {
+        recomputeSearch(false);
+    }
+}
+
+void TerminalCanvasItem::clearSearch() {
+    search_refresh_timer_.stop();
+    const bool had = !search_query_.isEmpty() || !matches_.empty();
+    search_query_.clear();
+    matches_.clear();
+    current_match_ = -1;
+    if (had) {
+        full_repaint_pending_ = true;
+        repaintAllBackbuffer();
+        update();
+        emit searchChanged();
+    }
+}
+
+void TerminalCanvasItem::recomputeSearch(bool keepPosition) {
+    std::optional<terminal::TerminalScreen::SearchMatch> anchor;
+    if (keepPosition && current_match_ >= 0 && current_match_ < static_cast<int>(matches_.size())) {
+        anchor = matches_[static_cast<std::size_t>(current_match_)];
+    }
+    matches_.clear();
+    current_match_ = -1;
+    if (tab_ && tab_->screen() && !search_query_.isEmpty()) {
+        const QByteArray u8 = search_query_.toUtf8();
+        matches_ = tab_->screen()->find_all(
+            std::string_view(u8.constData(), static_cast<std::size_t>(u8.size())),
+            search_case_sensitive_);
+    }
+    if (!matches_.empty()) {
+        current_match_ = static_cast<int>(matches_.size()) - 1;  // newest hit first
+        if (anchor) {
+            for (std::size_t i = 0; i < matches_.size(); ++i) {
+                if (matches_[i].line == anchor->line && matches_[i].start_col == anchor->start_col) {
+                    current_match_ = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+    }
+    if (!keepPosition) {
+        revealCurrentMatch();
+    }
+    full_repaint_pending_ = true;
+    repaintAllBackbuffer();
+    update();
+    emit searchChanged();
+}
+
+void TerminalCanvasItem::revealCurrentMatch() {
+    if (!tab_ || !tab_->screen() || current_match_ < 0 ||
+        current_match_ >= static_cast<int>(matches_.size())) {
+        return;
+    }
+    const int sb = tab_->screen()->scrollback_size();
+    const int line = matches_[static_cast<std::size_t>(current_match_)].line;
+    const int top = sb - scroll_offset_;
+    if (line >= top && line < top + grid_rows_) {
+        return;  // already on screen
+    }
+    // Centre the hit vertically.
+    const int next = std::clamp(sb - line + grid_rows_ / 2, 0, sb);
+    if (next != scroll_offset_) {
+        scroll_offset_ = next;
+        emit scrollChanged();
+    }
+}
+
+void TerminalCanvasItem::searchStep(int delta) {
+    if (matches_.empty()) {
+        return;
+    }
+    const int n = static_cast<int>(matches_.size());
+    current_match_ = ((current_match_ < 0 ? n : current_match_) + delta % n + n) % n;
+    revealCurrentMatch();
+    full_repaint_pending_ = true;
+    repaintAllBackbuffer();
+    update();
+    emit searchChanged();
+}
+
+void TerminalCanvasItem::searchNext() {
+    searchStep(1);
+}
+
+void TerminalCanvasItem::searchPrevious() {
+    searchStep(-1);
 }
 
 void TerminalCanvasItem::on_scrollback_changed(int total_scrollback_lines) {
@@ -576,6 +719,9 @@ void TerminalCanvasItem::keyPressEvent(QKeyEvent* event) {
     const int k = event->key();
     if (k == Qt::Key_Control || k == Qt::Key_Shift || k == Qt::Key_Alt || k == Qt::Key_Meta ||
         k == Qt::Key_AltGr) {
+        if (k == Qt::Key_Control) {
+            applyLinkCursor(true);
+        }
         QQuickPaintedItem::keyPressEvent(event);
         return;
     }
@@ -758,6 +904,21 @@ void TerminalCanvasItem::mousePressEvent(QMouseEvent* event) {
         return;
     }
 
+    if (event->button() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier) &&
+        tab_ && tab_->screen()) {
+        updateHoverLink(event->position(), true);
+        if (!hover_link_url_.isEmpty()) {
+            const QUrl url(hover_link_url_, QUrl::StrictMode);
+            if (url.isValid() && (url.scheme() == QLatin1String("http") ||
+                                  url.scheme() == QLatin1String("https") ||
+                                  url.scheme() == QLatin1String("ftp"))) {
+                QDesktopServices::openUrl(url);
+            }
+            event->accept();
+            return;
+        }
+    }
+
     if (event->button() == Qt::LeftButton && tab_ && tab_->screen()) {
         const bool hadSelection = has_selection_;
         const auto [row, col] = pointToCell(event->position());
@@ -803,6 +964,152 @@ void TerminalCanvasItem::mouseReleaseEvent(QMouseEvent* event) {
     }
 }
 
+void TerminalCanvasItem::hoverMoveEvent(QHoverEvent* event) {
+    updateHoverLink(event->position(), event->modifiers().testFlag(Qt::ControlModifier));
+    QQuickPaintedItem::hoverMoveEvent(event);
+}
+
+void TerminalCanvasItem::hoverLeaveEvent(QHoverEvent* event) {
+    clearHoverLink();
+    QQuickPaintedItem::hoverLeaveEvent(event);
+}
+
+void TerminalCanvasItem::keyReleaseEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Control) {
+        applyLinkCursor(false);
+    }
+    QQuickPaintedItem::keyReleaseEvent(event);
+}
+
+void TerminalCanvasItem::applyLinkCursor(bool ctrlDown) {
+    if (!hover_link_url_.isEmpty() && ctrlDown) {
+        setCursor(Qt::PointingHandCursor);
+    } else {
+        setCursor(Qt::IBeamCursor);
+    }
+}
+
+void TerminalCanvasItem::clearHoverLink() {
+    hover_cell_row_ = -1;
+    hover_cell_col_ = -1;
+    if (hover_link_url_.isEmpty()) {
+        return;
+    }
+    hover_link_url_.clear();
+    hover_link_segs_.clear();
+    applyLinkCursor(false);
+    emit hoveredLinkChanged();
+    full_repaint_pending_ = true;
+    repaintAllBackbuffer();
+    update();
+}
+
+void TerminalCanvasItem::updateHoverLink(const QPointF& pos, bool ctrlDown) {
+    if (!tab_ || !tab_->screen()) {
+        return;
+    }
+    const auto [row, col] = pointToCell(pos);
+    if (row == hover_cell_row_ && col == hover_cell_col_) {
+        applyLinkCursor(ctrlDown);
+        return;
+    }
+    hover_cell_row_ = row;
+    hover_cell_col_ = col;
+
+    const auto snap = tab_->screen()->snapshot(scroll_offset_);
+    const int nrows = static_cast<int>(snap.lines.size());
+    QString found;
+    std::vector<LinkSegment> segs;
+    if (row >= 0 && row < nrows) {
+        // Join soft-wrapped rows: `wrapped` marks a row that continues the one above it.
+        int first = row;
+        while (first > 0 && snap.lines[static_cast<std::size_t>(first)].wrapped) --first;
+        int last = row;
+        while (last + 1 < nrows && snap.lines[static_cast<std::size_t>(last + 1)].wrapped) ++last;
+
+        QString text;
+        std::vector<std::pair<int, int>> pos_of;  // per UTF-16 unit: (row, col)
+        for (int r = first; r <= last; ++r) {
+            const auto& cells = snap.lines[static_cast<std::size_t>(r)].cells;
+            const int n = std::min<int>(grid_cols_, static_cast<int>(cells.size()));
+            for (int c = 0; c < n; ++c) {
+                const auto& cell = cells[static_cast<std::size_t>(c)];
+                if (cell.width == 0) continue;
+                const QString piece = cell.utf8.empty()
+                                          ? QStringLiteral(" ")
+                                          : QString::fromUtf8(cell.utf8.data(),
+                                                              static_cast<qsizetype>(cell.utf8.size()));
+                for (qsizetype k = 0; k < piece.size(); ++k) {
+                    text.append(piece[k]);
+                    pos_of.emplace_back(r, c);
+                }
+            }
+        }
+
+        static const QRegularExpression kUrl(
+            QStringLiteral(R"((?:https?|ftp)://[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%']+)"),
+            QRegularExpression::CaseInsensitiveOption);
+        auto it = kUrl.globalMatch(text);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            qsizetype start = m.capturedStart();
+            qsizetype end = m.capturedEnd();
+            // Trim trailing punctuation that is almost always prose, and unbalanced closers.
+            while (end > start) {
+                const QChar ch = text[end - 1];
+                const QStringView body = QStringView(text).mid(start, end - start);
+                if (QStringLiteral(".,;:!?'").contains(ch) ||
+                    (ch == QLatin1Char(')') && body.count(QLatin1Char('(')) < body.count(QLatin1Char(')'))) ||
+                    (ch == QLatin1Char(']') && body.count(QLatin1Char('[')) < body.count(QLatin1Char(']')))) {
+                    --end;
+                } else {
+                    break;
+                }
+            }
+            if (end - start < 10) continue;
+            bool hit = false;
+            for (qsizetype i = start; i < end; ++i) {
+                if (pos_of[static_cast<std::size_t>(i)].first == row &&
+                    pos_of[static_cast<std::size_t>(i)].second == col) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) continue;
+            found = text.mid(start, end - start);
+            const int base = snap.scrollback - std::clamp(scroll_offset_, 0, snap.scrollback);
+            for (qsizetype i = start; i < end; ++i) {
+                const auto [r, c] = pos_of[static_cast<std::size_t>(i)];
+                if (!segs.empty() && segs.back().line == base + r && segs.back().end_col >= c) {
+                    segs.back().end_col = std::max(segs.back().end_col, c + 1);
+                } else {
+                    segs.push_back(LinkSegment{base + r, c, c + 1});
+                }
+            }
+            // Wide cells span two columns.
+            for (auto& sgm : segs) {
+                const auto& cells = snap.lines[static_cast<std::size_t>(sgm.line - base)].cells;
+                if (sgm.end_col < static_cast<int>(cells.size()) &&
+                    cells[static_cast<std::size_t>(sgm.end_col)].width == 0) {
+                    ++sgm.end_col;
+                }
+            }
+            break;
+        }
+    }
+
+    const bool changed = found != hover_link_url_;
+    hover_link_url_ = found;
+    hover_link_segs_ = std::move(segs);
+    applyLinkCursor(ctrlDown);
+    if (changed) {
+        emit hoveredLinkChanged();
+        full_repaint_pending_ = true;
+        repaintAllBackbuffer();
+        update();
+    }
+}
+
 void TerminalCanvasItem::mouseDoubleClickEvent(QMouseEvent* event) {
     if (event->button() != Qt::LeftButton || !tab_ || !tab_->screen()) {
         QQuickPaintedItem::mouseDoubleClickEvent(event);
@@ -845,6 +1152,7 @@ void TerminalCanvasItem::wheelEvent(QWheelEvent* event) {
     if (!tab_ || !tab_->screen()) {
         return;
     }
+    clearHoverLink();
     const int delta = event->angleDelta().y();
     if (delta == 0) {
         event->accept();

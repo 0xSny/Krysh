@@ -26,7 +26,8 @@ ApplicationWindow {
     readonly property var appPortForward: portForwardController
     readonly property var appCloudSync: cloudSyncController
     readonly property var appRemoteOps: remoteOpsController
-    readonly property var filteredSidebarModel: {
+    // Flat, search-filtered items of the current section (drives the count badge / empty hint).
+    readonly property var sidebarSource: {
         let src = vaultController.knownHosts
         if (sidebarSection === "hosts") src = vaultController.hosts
         else if (sidebarSection === "keys") src = vaultController.sshKeys
@@ -46,6 +47,7 @@ ApplicationWindow {
                 (item.content || "") + " " +
                 (item.interpreter || "") + " " +
                 (item.category || "") + " " +
+                (item.groupName || "") + " " +
                 (item.username || "")
             ).toLowerCase()
             if (hay.indexOf(q) !== -1) {
@@ -53,6 +55,159 @@ ApplicationWindow {
             }
         }
         return out
+    }
+    // What the list actually shows: hosts get 置顶 / 最近连接 / group sections, others stay flat.
+    readonly property var filteredSidebarModel: sidebarSection === "hosts" ? buildHostRows(sidebarSource) : sidebarSource
+    property var collapsedSections: ({})
+
+    function toggleSection(key) {
+        const next = Object.assign({}, collapsedSections)
+        next[key] = !next[key]
+        collapsedSections = next
+    }
+
+    function buildHostRows(src) {
+        const byLabel = function(a, b) { return (a.label || "").localeCompare(b.label || "", "zh") }
+        if (searchQuery !== "") {
+            // Searching: flat list, best candidates first so Enter connects to the likely target.
+            const flat = src.slice()
+            flat.sort(function(a, b) {
+                return (Number(!!b.pinned) - Number(!!a.pinned)) || ((b.lastUsedMs || 0) - (a.lastUsedMs || 0)) || byLabel(a, b)
+            })
+            return flat
+        }
+        const pinned = src.filter(function(h) { return h.pinned }).sort(byLabel)
+        const rest = src.filter(function(h) { return !h.pinned })
+        // Recents only pay off once the list is long enough to scroll.
+        const recent = src.length >= 6
+            ? rest.filter(function(h) { return (h.lastUsedMs || 0) > 0 })
+                  .sort(function(a, b) { return b.lastUsedMs - a.lastUsedMs }).slice(0, 5)
+            : []
+        const groups = {}
+        const order = []
+        const ungrouped = []
+        for (let i = 0; i < rest.length; ++i) {
+            const h = rest[i]
+            if (h.groupId) {
+                if (!groups[h.groupId]) {
+                    groups[h.groupId] = { name: h.groupName || "", hosts: [] }
+                    order.push(h.groupId)
+                }
+                groups[h.groupId].hosts.push(h)
+            } else {
+                ungrouped.push(h)
+            }
+        }
+        ungrouped.sort(byLabel)
+        if (pinned.length === 0 && recent.length === 0 && order.length === 0) {
+            return ungrouped
+        }
+        order.sort(function(a, b) { return groups[a].name.localeCompare(groups[b].name, "zh") })
+        const rows = []
+        const pushSection = function(key, title, list) {
+            if (list.length === 0) return
+            rows.push({ isHeader: true, key: key, title: title, count: list.length })
+            if (!collapsedSections[key]) {
+                for (let j = 0; j < list.length; ++j) rows.push(list[j])
+            }
+        }
+        pushSection("pinned", "置顶", pinned)
+        pushSection("recent", "最近连接", recent)
+        for (let k = 0; k < order.length; ++k) {
+            pushSection("g:" + order[k], groups[order[k]].name, groups[order[k]].hosts.sort(byLabel))
+        }
+        pushSection("ungrouped", order.length > 0 ? "未分组" : "全部主机", ungrouped)
+        return rows
+    }
+
+    function copyText(text) {
+        clipboardHelper.text = text
+        clipboardHelper.selectAll()
+        clipboardHelper.copy()
+        clipboardHelper.text = ""
+    }
+
+    TextEdit {
+        id: clipboardHelper
+        visible: false
+    }
+
+    // Right-click menu for sidebar items.
+    GlassMenu {
+        id: itemMenu
+        property var item: null
+        property string section: ""
+        function openFor(obj, sec) {
+            item = obj
+            section = sec
+            popup()
+        }
+        GlassMenuItem {
+            text: "连接"
+            visible: itemMenu.section === "hosts"
+            onTriggered: mainWindow.runPrimaryAction(itemMenu.item)
+        }
+        GlassMenuItem {
+            text: "在 SFTP 中打开"
+            visible: itemMenu.section === "hosts"
+            onTriggered: { workspaceMode = "sftp"; sftpController.connectHost(itemMenu.item.id) }
+        }
+        GlassMenuItem {
+            text: itemMenu.item && itemMenu.item.pinned ? "取消置顶" : "置顶"
+            visible: itemMenu.section === "hosts"
+            onTriggered: vaultController.setHostPinned(itemMenu.item.id, !itemMenu.item.pinned)
+        }
+        GlassMenuItem {
+            text: "复制 SSH 命令"
+            visible: itemMenu.section === "hosts"
+            onTriggered: {
+                const h = itemMenu.item
+                mainWindow.copyText("ssh " + (h.port && h.port !== 22 ? "-p " + h.port + " " : "") + h.username + "@" + h.hostname)
+                toastBanner.show("已复制 SSH 命令", false)
+            }
+        }
+        GlassMenuItem {
+            text: "发送到当前终端"
+            visible: itemMenu.section === "snippets"
+            onTriggered: mainWindow.runPrimaryAction(itemMenu.item)
+        }
+        GlassMenuItem {
+            text: "复制命令"
+            visible: itemMenu.section === "snippets"
+            onTriggered: { mainWindow.copyText(itemMenu.item.command || ""); toastBanner.show("已复制命令", false) }
+        }
+        GlassMenuItem {
+            text: "运行…"
+            visible: itemMenu.section === "scripts"
+            onTriggered: scriptRunDialog.openForScript(itemMenu.item)
+        }
+        GlassMenuItem {
+            text: "上传公钥到服务器…"
+            visible: itemMenu.section === "keys"
+            onTriggered: keyDeployDialog.openForKey(itemMenu.item)
+        }
+        GlassMenuItem {
+            text: "复制指纹"
+            visible: itemMenu.section === "known_hosts" || itemMenu.section === "keys"
+            onTriggered: { mainWindow.copyText(itemMenu.item.fingerprint || ""); toastBanner.show("已复制指纹", false) }
+        }
+        GlassMenuItem {
+            text: "编辑…"
+            visible: itemMenu.section !== "known_hosts"
+            onTriggered: {
+                const s = itemMenu.section
+                if (s === "hosts") hostEditorDialog.openForEdit(itemMenu.item)
+                else if (s === "keys") keyEditorDialog.openForEdit(itemMenu.item)
+                else if (s === "snippets") snippetEditorDialog.openForEdit(itemMenu.item)
+                else if (s === "scripts") scriptEditorDialog.openForEdit(itemMenu.item)
+            }
+        }
+        GlassMenuSeparator {}
+        GlassMenuItem {
+            text: "删除"
+            danger: true
+            onTriggered: mainWindow.confirmDelete(itemMenu.section, itemMenu.item)
+        }
     }
 
     Component.onCompleted: {
@@ -65,7 +220,7 @@ ApplicationWindow {
                                       snippetEditorDialog.visible || scriptEditorDialog.visible || scriptRunDialog.visible ||
                                       portForwardEditorDialog.visible || cloudSyncDialog.visible || settingsDialog.visible ||
                                       quickConnectDialog.visible || hostKeyVerifyDialog.visible || confirmDialog.visible ||
-                                      localShellMenu.visible
+                                      localShellMenu.visible || itemMenu.visible
 
     function toggleMaximize() {
         if (mainWindow.visibility === Window.Maximized) {
@@ -222,7 +377,20 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+F"
         enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
+        onActivated: {
+            if (workspaceMode === "terminal" && sessionManager.activeTab !== null) findBar.show()
+            else mainWindow.focusSearch()
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+K"
+        enabled: mainWindow.workspaceReady && !mainWindow.modalOpen
         onActivated: mainWindow.focusSearch()
+    }
+    Shortcut {
+        sequences: ["F3", "Shift+F3"]
+        enabled: mainWindow.workspaceReady && findBar.visible
+        onActivated: findBar.target.searchPrevious()
     }
     Shortcut {
         sequence: "Ctrl+Shift+B"
@@ -259,6 +427,9 @@ ApplicationWindow {
 
     Connections {
         target: sftpController
+        function onNotice(message) {
+            toastBanner.show(message, false)
+        }
         function onHostKeyVerificationNeeded(status, host, port, algorithm, fingerprintSha256, publicKeyBase64, expectedFingerprintSha256) {
             hostKeyVerifyDialog.present("", status, host, port, algorithm, fingerprintSha256, expectedFingerprintSha256, "sftp")
         }
@@ -319,6 +490,28 @@ ApplicationWindow {
         target: cloudSyncController
         function onSyncCompleted(summary) {
             toastBanner.show(summary, false)
+        }
+    }
+
+    FolderDialog {
+        id: sshDirDialog
+        title: "选择包含 config / 私钥 / known_hosts 的目录"
+        onAccepted: mainWindow.importSsh(selectedFolder.toString())
+    }
+
+    function importSsh(dir) {
+        const res = vaultController.importFromSshDirectory(dir || "")
+        if (!res.ok) {
+            toastBanner.show(res.error || "导入失败", true)
+            return
+        }
+        sidebarSection = "hosts"
+        sidebarVisible = true
+        const notes = res.notes || []
+        if (notes.length > 0) {
+            confirmDialog.ask(res.summary, "· " + notes.join("\n· "), "知道了", null, false)
+        } else {
+            toastBanner.show(res.summary, false)
         }
     }
 
@@ -595,13 +788,30 @@ ApplicationWindow {
                                     anchors.rightMargin: 6
                                     spacing: 6
 
+                                    // Connection state: green ok, pulsing amber connecting / reconnecting,
+                                    // red failed, grey ended.
                                     Rectangle {
-                                        width: 7
-                                        height: 7
+                                        id: tabStateDot
+                                        readonly property bool pulsing: modelData.busy || modelData.reconnecting
+                                        Layout.preferredWidth: 8
+                                        Layout.preferredHeight: 8
+                                        Layout.alignment: Qt.AlignVCenter
                                         radius: 4
-                                        color: modelData.connected
-                                               ? Theme.success
-                                               : (modelData.hasError ? Theme.danger : Theme.warning)
+                                        color: modelData.connected ? Theme.success
+                                             : pulsing ? Theme.warning
+                                             : modelData.hasError ? Theme.danger
+                                             : Theme.textMuted
+                                        SequentialAnimation on opacity {
+                                            running: tabStateDot.pulsing
+                                            loops: Animation.Infinite
+                                            NumberAnimation { to: 0.3; duration: 600; easing.type: Easing.InOutSine }
+                                            NumberAnimation { to: 1.0; duration: 600; easing.type: Easing.InOutSine }
+                                            onStopped: tabStateDot.opacity = 1
+                                        }
+                                        ToolTip.visible: tabDotHover.hovered
+                                        ToolTip.delay: 400
+                                        ToolTip.text: modelData.statusText
+                                        HoverHandler { id: tabDotHover }
                                     }
 
                                     Text {
@@ -611,8 +821,18 @@ ApplicationWindow {
                                         elide: Text.ElideRight
                                         font.family: Theme.fontSans
                                         font.pixelSize: 12
-                                        font.weight: isActive ? Font.DemiBold : Font.Normal
-                                        color: isActive ? Theme.textPrimary : Theme.textSecondary
+                                        font.weight: (isActive || modelData.activity) ? Font.DemiBold : Font.Normal
+                                        color: (isActive || modelData.activity) ? Theme.textPrimary : Theme.textSecondary
+                                    }
+
+                                    // Unseen output in a background tab.
+                                    Rectangle {
+                                        visible: modelData.activity
+                                        Layout.preferredWidth: 6
+                                        Layout.preferredHeight: 6
+                                        Layout.alignment: Qt.AlignVCenter
+                                        radius: 3
+                                        color: Theme.accent
                                     }
 
                                     Rectangle {
@@ -932,7 +1152,7 @@ ApplicationWindow {
                             Text {
                                 id: countTxt
                                 anchors.centerIn: parent
-                                text: sidebarList.count
+                                text: mainWindow.sidebarSource.length
                                 font.family: Theme.fontMono
                                 font.pixelSize: 11
                                 color: Theme.textSecondary
@@ -951,14 +1171,18 @@ ApplicationWindow {
                             id: searchBox
                             Layout.fillWidth: true
                             implicitHeight: 32
-                            placeholderText: "搜索…  Ctrl+Shift+F"
+                            placeholderText: "搜索…  Ctrl+Shift+K"
                             font.family: Theme.fontSans
                             font.pixelSize: 12
                             onTextChanged: searchQuery = text.trim().toLowerCase()
                             // Enter runs the first match (connect host / run snippet ...), Esc clears.
                             onAccepted: {
-                                if (sidebarList.count > 0) {
-                                    mainWindow.runPrimaryAction(mainWindow.filteredSidebarModel[0])
+                                const rows = mainWindow.filteredSidebarModel
+                                for (let i = 0; i < rows.length; ++i) {
+                                    if (!rows[i].isHeader) {
+                                        mainWindow.runPrimaryAction(rows[i])
+                                        return
+                                    }
                                 }
                             }
                             Keys.onEscapePressed: {
@@ -1002,10 +1226,21 @@ ApplicationWindow {
                         model: mainWindow.filteredSidebarModel
 
                         // Empty / no-match hint instead of a blank panel
+                        GlassButton {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            anchors.top: emptyHint.bottom
+                            anchors.topMargin: 12
+                            visible: emptyHint.visible && searchQuery === "" && sidebarSection === "hosts"
+                            text: "从 ~/.ssh 导入"
+                            implicitHeight: 30
+                            tooltip: "导入 ssh config 中的主机、私钥与 known_hosts"
+                            onClicked: mainWindow.importSsh("")
+                        }
                         Text {
+                            id: emptyHint
                             anchors.centerIn: parent
                             width: parent.width - 24
-                            visible: sidebarList.count === 0
+                            visible: mainWindow.sidebarSource.length === 0
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
                             lineHeight: 1.3
@@ -1026,22 +1261,64 @@ ApplicationWindow {
                             id: card
                             required property var modelData
                             // HoverHandler (unlike MouseArea.containsMouse) stays hovered over child buttons.
-                            readonly property bool hovered: cardHoverHandler.hovered
+                            readonly property bool isHeader: modelData.isHeader === true
+                            readonly property bool hovered: cardHoverHandler.hovered && !isHeader
                             width: sidebarList.width
-                            height: 60
+                            height: isHeader ? 26 : 60
                             radius: Theme.radiusMd
-                            color: hovered ? Theme.surfaceGlassStrong : Qt.rgba(1.0, 1.0, 1.0, 0.52)
-                            border.width: 1
+                            color: isHeader ? "transparent" : (hovered ? Theme.surfaceGlassStrong : Qt.rgba(1.0, 1.0, 1.0, 0.52))
+                            border.width: isHeader ? 0 : 1
                             border.color: hovered ? Theme.borderGlass : Theme.borderSubtle
 
                             HoverHandler { id: cardHoverHandler }
 
+                            // Section header (置顶 / 最近连接 / 分组), click to collapse.
+                            RowLayout {
+                                visible: card.isHeader
+                                anchors.fill: parent
+                                anchors.leftMargin: 4
+                                anchors.rightMargin: 4
+                                spacing: 6
+                                Text {
+                                    text: card.isHeader && mainWindow.collapsedSections[modelData.key] ? "▸" : "▾"
+                                    font.pixelSize: 11
+                                    color: Theme.textMuted
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: card.isHeader ? modelData.title : ""
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: 11
+                                    font.weight: Font.DemiBold
+                                    color: Theme.textSecondary
+                                }
+                                Text {
+                                    text: card.isHeader ? modelData.count : ""
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 10
+                                    color: Theme.textMuted
+                                }
+                            }
+
                             MouseArea {
                                 anchors.fill: parent
-                                onDoubleClicked: mainWindow.runPrimaryAction(modelData)
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: card.isHeader ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: (mouse) => {
+                                    if (card.isHeader) {
+                                        mainWindow.toggleSection(modelData.key)
+                                    } else if (mouse.button === Qt.RightButton) {
+                                        itemMenu.openFor(modelData, sidebarSection)
+                                    }
+                                }
+                                onDoubleClicked: (mouse) => {
+                                    if (!card.isHeader && mouse.button === Qt.LeftButton) mainWindow.runPrimaryAction(modelData)
+                                }
                             }
 
                             RowLayout {
+                                visible: !card.isHeader
                                 anchors.fill: parent
                                 anchors.leftMargin: 10
                                 anchors.rightMargin: 8
@@ -1056,7 +1333,7 @@ ApplicationWindow {
                                         elide: Text.ElideRight
                                         text: sidebarSection === "known_hosts"
                                               ? (modelData.hostPattern + ":" + modelData.port)
-                                              : modelData.label
+                                              : ((modelData.pinned ? "★ " : "") + (modelData.label || ""))
                                         font.family: Theme.fontSans
                                         font.pixelSize: 13
                                         font.weight: Font.Medium
@@ -1272,7 +1549,7 @@ ApplicationWindow {
                     Text {
                         Layout.alignment: Qt.AlignHCenter
                         Layout.topMargin: 6
-                        text: "Ctrl+Shift+N 快速连接 · Ctrl+Shift+T 本地终端 · Ctrl+Tab 切换标签 · Ctrl+Shift+F 搜索"
+                        text: "Ctrl+Shift+N 快速连接 · Ctrl+Shift+T 本地终端 · Ctrl+Tab 切换标签 · Ctrl+Shift+K 搜索主机"
                         font.family: Theme.fontSans
                         font.pixelSize: 11
                         color: Theme.textMuted
@@ -1327,21 +1604,24 @@ ApplicationWindow {
                                     text: parent.parent.focusedTabObj ? parent.parent.focusedTabObj.statusText : ""
                                     font.family: Theme.fontSans
                                     font.pixelSize: 11
-                                    color: (parent.parent.focusedTabObj && parent.parent.focusedTabObj.hasError)
-                                           ? Theme.danger
+                                    color: !parent.parent.focusedTabObj ? Theme.textSecondary
+                                           : parent.parent.focusedTabObj.reconnecting ? Theme.warning
+                                           : parent.parent.focusedTabObj.hasError ? Theme.danger
                                            : Theme.textSecondary
                                 }
                             }
 
                             Text {
+                                readonly property string link: terminalCanvas.hoveredLink || secondaryCanvas.hoveredLink
                                 Layout.fillWidth: true
-                                elide: Text.ElideRight
-                                text: (parent.focusedTabObj && parent.focusedTabObj.hasError)
-                                      ? parent.focusedTabObj.errorMessage
-                                      : ""
+                                elide: Text.ElideMiddle
+                                text: link !== "" ? ("Ctrl+单击打开  " + link)
+                                      : (parent.focusedTabObj && parent.focusedTabObj.hasError)
+                                        ? parent.focusedTabObj.errorMessage
+                                        : ""
                                 font.family: Theme.fontSans
                                 font.pixelSize: 11
-                                color: Theme.danger
+                                color: link !== "" ? Theme.accent : Theme.danger
                             }
 
                             // Split mode segmented control
@@ -1432,6 +1712,15 @@ ApplicationWindow {
                                 implicitHeight: 26
                                 tooltip: "放大字号 (Ctrl+=，Ctrl+0 还原)"
                                 onClicked: sessionManager.fontSize = sessionManager.fontSize + 1
+                            }
+                            GlassButton {
+                                text: "查找"
+                                variant: "ghost"
+                                implicitWidth: 40
+                                implicitHeight: 26
+                                fontSize: 11
+                                tooltip: "在终端输出中查找 (Ctrl+Shift+F)"
+                                onClicked: findBar.show()
                             }
                             GlassButton {
                                 text: "复制"
@@ -1526,6 +1815,125 @@ ApplicationWindow {
                                 themeId: mainWindow.appSession.themeId
                                 fontSize: mainWindow.appSession.fontSize
                             }
+                        }
+                    }
+                }
+
+                // Find-in-terminal bar (Ctrl+Shift+F), VS Code style floating at the top-right.
+                GlassCard {
+                    id: findBar
+                    property bool open: false
+                    property var target: terminalCanvas
+                    visible: open && workspaceMode === "terminal" && sessionManager.activeTab !== null
+                    z: 50
+                    anchors.top: parent.top
+                    anchors.topMargin: 44
+                    anchors.right: parent.right
+                    anchors.rightMargin: 16
+                    width: 380
+                    height: 40
+                    fillColor: Theme.surfaceGlassStrong
+                    showShadow: true
+
+                    function show() {
+                        target = (mainWindow.splitActive && sessionManager.focusedPane === 1) ? secondaryCanvas : terminalCanvas
+                        open = true
+                        findField.forceActiveFocus()
+                        findField.selectAll()
+                        if (findField.text !== "") target.setSearch(findField.text, caseBtn.active)
+                    }
+                    function hide() {
+                        open = false
+                        terminalCanvas.clearSearch()
+                        secondaryCanvas.clearSearch()
+                        mainWindow.focusTerminal()
+                    }
+
+                    Timer {
+                        id: findDebounce
+                        interval: 120
+                        onTriggered: findBar.target.setSearch(findField.text, caseBtn.active)
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        spacing: 4
+
+                        GlassTextField {
+                            id: findField
+                            Layout.fillWidth: true
+                            implicitHeight: 28
+                            font.pixelSize: 12
+                            placeholderText: "在终端输出中查找"
+                            onTextChanged: findDebounce.restart()
+                            // Enter = older hit (search runs upwards like most terminals), Shift+Enter = newer.
+                            Keys.onReturnPressed: (event) => {
+                                findDebounce.stop()
+                                findBar.target.setSearch(text, caseBtn.active)
+                                if (event.modifiers & Qt.ShiftModifier) findBar.target.searchNext()
+                                else findBar.target.searchPrevious()
+                            }
+                            Keys.onEnterPressed: (event) => {
+                                findDebounce.stop()
+                                findBar.target.setSearch(text, caseBtn.active)
+                                if (event.modifiers & Qt.ShiftModifier) findBar.target.searchNext()
+                                else findBar.target.searchPrevious()
+                            }
+                            Keys.onEscapePressed: findBar.hide()
+                        }
+
+                        Text {
+                            Layout.minimumWidth: 52
+                            horizontalAlignment: Text.AlignHCenter
+                            text: {
+                                if (findField.text === "") return ""
+                                const n = findBar.target ? findBar.target.searchMatchCount : 0
+                                if (n === 0) return "无结果"
+                                return (findBar.target.searchCurrentIndex + 1) + " / " + n
+                            }
+                            font.family: Theme.fontMono
+                            font.pixelSize: 11
+                            color: (findField.text !== "" && findBar.target && findBar.target.searchMatchCount === 0)
+                                   ? Theme.danger : Theme.textSecondary
+                        }
+
+                        GlassButton {
+                            id: caseBtn
+                            text: "Aa"
+                            variant: "tab"
+                            implicitWidth: 30
+                            implicitHeight: 26
+                            fontSize: 11
+                            tooltip: "区分大小写"
+                            onClicked: {
+                                active = !active
+                                findBar.target.setSearch(findField.text, active)
+                            }
+                        }
+                        GlassButton {
+                            text: "↑"
+                            variant: "ghost"
+                            implicitWidth: 26
+                            implicitHeight: 26
+                            tooltip: "上一个（更早的输出）Enter"
+                            onClicked: findBar.target.searchPrevious()
+                        }
+                        GlassButton {
+                            text: "↓"
+                            variant: "ghost"
+                            implicitWidth: 26
+                            implicitHeight: 26
+                            tooltip: "下一个（更新的输出）Shift+Enter"
+                            onClicked: findBar.target.searchNext()
+                        }
+                        GlassButton {
+                            text: "✕"
+                            variant: "ghost"
+                            implicitWidth: 26
+                            implicitHeight: 26
+                            tooltip: "关闭 (Esc)"
+                            onClicked: findBar.hide()
                         }
                     }
                 }
@@ -1675,6 +2083,8 @@ ApplicationWindow {
         onRequestOpenCloudSync: cloudSyncDialog.open()
         onRequestExportBundle: exportBundleDialog.open()
         onRequestImportBundle: importBundleDialog.open()
+        onRequestImportSsh: mainWindow.importSsh("")
+        onRequestImportSshFrom: sshDirDialog.open()
     }
 
     QuickConnectDialog {

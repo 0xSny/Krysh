@@ -180,3 +180,39 @@ TEST_CASE("TerminalScreen clamps huge dimensions, prevents reentrant renderer de
     const std::string pasted_str(pasted.begin(), pasted.end());
     REQUIRE(pasted_str == "\x1b[200~safe;rm -rf /\x1b[201~");
 }
+
+TEST_CASE("TerminalScreen find_all searches scrollback and live rows with column mapping", "[terminal]") {
+    krysh::terminal::TerminalScreen screen(40, 4, 100);
+    screen.feed("alpha ERROR one\r\n");
+    screen.feed("beta\r\n");
+    screen.feed("\xe4\xb8\xad\xe6\x96\x87 error two error\r\n");  // two wide CJK chars, then text
+    screen.feed("gamma\r\n");
+    screen.feed("delta");
+    REQUIRE(screen.scrollback_size() >= 1);
+
+    const auto insensitive = screen.find_all("error", false);
+    REQUIRE(insensitive.size() == 3);
+    // Oldest first: the scrolled-off "alpha ERROR one" line comes before the live rows.
+    CHECK(insensitive[0].line == 0);
+    CHECK(insensitive[0].start_col == 6);
+    CHECK(insensitive[0].end_col == 11);
+    // Two wide CJK cells (4 columns) + one space precede the first match on that line.
+    CHECK(insensitive[1].start_col == 5);
+    CHECK(insensitive[1].end_col == 10);
+    CHECK(insensitive[2].line == insensitive[1].line);
+    CHECK(insensitive[2].start_col == 15);
+
+    const auto sensitive = screen.find_all("ERROR", true);
+    REQUIRE(sensitive.size() == 1);
+    CHECK(sensitive[0].line == 0);
+
+    const auto cjk = screen.find_all("\xe6\x96\x87", true);  // second CJK char
+    REQUIRE(cjk.size() == 1);
+    CHECK(cjk[0].start_col == 2);
+    CHECK(cjk[0].end_col == 4);
+
+    CHECK(screen.find_all("", false).empty());
+    CHECK(screen.find_all("nomatch", false).empty());
+    CHECK(screen.find_all("error", false, 2).size() == 2);
+}
+

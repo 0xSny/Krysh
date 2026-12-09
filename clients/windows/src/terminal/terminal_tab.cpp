@@ -3,6 +3,9 @@
 #include "krysh/ssh/known_hosts_verifier.hpp"
 
 #include <QMetaObject>
+#include <QSettings>
+#include <QThread>
+#include <array>
 #include <sodium.h>
 
 namespace krysh::win {
@@ -20,6 +23,21 @@ QString state_display_text(ssh::SshState s) {
         case ssh::SshState::Error: return QStringLiteral("连接异常");
     }
     return {};
+}
+
+constexpr std::array<int, 8> kRetryDelaysSec{2, 4, 8, 15, 30, 30, 30, 30};
+
+bool auto_reconnect_enabled() {
+    return QSettings(QStringLiteral("Krysh"), QStringLiteral("Krysh"))
+        .value(QStringLiteral("terminal/autoReconnect"), true)
+        .toBool();
+}
+
+/// Errors that mean "the link went away", as opposed to configuration / trust problems that a
+/// retry can never fix (auth failure, rejected host key, bad arguments).
+bool is_transient(ErrorCode code) {
+    return code == ErrorCode::NetworkFailed || code == ErrorCode::SshChannelFailed ||
+           code == ErrorCode::SshHandshakeFailed;
 }
 
 QString local_shell_subtitle(LocalShellKind kind) {
@@ -52,6 +70,8 @@ TerminalTab::TerminalTab(QString tabId,
     screen_.set_output_callback([this](std::span<const std::uint8_t> bytes) {
         sendBytes(bytes);
     });
+    retry_timer_.setInterval(1000);
+    connect(&retry_timer_, &QTimer::timeout, this, &TerminalTab::retryTick);
 }
 
 TerminalTab::TerminalTab(QString tabId,
@@ -91,6 +111,14 @@ TerminalTab::~TerminalTab() {
 }
 
 void TerminalTab::start() {
+    // A start requested by the user begins a fresh outage budget.
+    stopAutoReconnect();
+    retry_attempt_ = 0;
+    beginSession();
+}
+
+void TerminalTab::beginSession() {
+    ever_connected_ = false;
     const std::uint64_t gen = session_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     error_message_.clear();
     {
@@ -105,7 +133,10 @@ void TerminalTab::start() {
         std::string err;
         const bool ok = conpty_session_.start(
             local_shell_kind_, screen_.cols(), screen_.rows(),
-            [this](std::span<const std::uint8_t> bytes) { screen_.feed(bytes); },
+            [this](std::span<const std::uint8_t> bytes) {
+                screen_.feed(bytes);
+                noteOutput();
+            },
             [this, gen](int exitCode) {
                 QMetaObject::invokeMethod(
                     this,
@@ -137,6 +168,18 @@ void TerminalTab::start() {
             this,
             [this, gen, next]() {
                 if (gen != session_gen_.load(std::memory_order_acquire)) return;
+                if (next == ssh::SshState::Connected) {
+                    if (retry_attempt_ > 0) {
+                        feedNotice(QStringLiteral("\x1b[32m[已重新连接]\x1b[0m"));
+                    }
+                    ever_connected_ = true;
+                    retry_attempt_ = 0;
+                } else if (next == ssh::SshState::Disconnected && state_ != ssh::SshState::Error) {
+                    handleCleanDisconnect();
+                    return;
+                } else if (next == ssh::SshState::Error) {
+                    return;  // on_error follows with the reason
+                }
                 state_ = next;
                 status_text_ = state_display_text(next);
                 emit statusChanged();
@@ -146,18 +189,17 @@ void TerminalTab::start() {
 
     cbs.on_data = [this](std::span<const std::uint8_t> bytes) {
         screen_.feed(bytes);
+        noteOutput();
     };
 
     cbs.on_error = [this, gen](const Error& err) {
         const QString msg = QString::fromStdString(err.message);
+        const ErrorCode code = err.code;
         QMetaObject::invokeMethod(
             this,
-            [this, gen, msg]() {
+            [this, gen, code, msg]() {
                 if (gen != session_gen_.load(std::memory_order_acquire)) return;
-                error_message_ = msg;
-                state_ = ssh::SshState::Error;
-                status_text_ = QStringLiteral("连接失败");
-                emit statusChanged();
+                handleSessionLost(code, msg);
             },
             Qt::QueuedConnection);
     };
@@ -222,11 +264,120 @@ void TerminalTab::start() {
 
     auto res = ssh_session_.connect(config_, std::move(cbs));
     if (!res) {
-        state_ = ssh::SshState::Error;
-        error_message_ = QString::fromStdString(res.error().message);
-        status_text_ = QStringLiteral("连接失败");
+        handleSessionLost(res.error().code, QString::fromStdString(res.error().message));
+    }
+}
+
+void TerminalTab::handleSessionLost(ErrorCode code, const QString& message) {
+    const bool was_connected = ever_connected_;
+    ever_connected_ = false;
+    error_message_ = message;
+    state_ = ssh::SshState::Error;
+    status_text_ = was_connected ? QStringLiteral("连接中断") : QStringLiteral("连接失败");
+    if (was_connected) {
+        resetRemoteModes();
+        feedNotice(QStringLiteral("\x1b[33m[连接中断：%1]\x1b[0m").arg(message));
+    }
+
+    const bool eligible = backend_ == BackendKind::Ssh && is_transient(code) &&
+                          (was_connected || retry_attempt_ > 0) &&
+                          retry_attempt_ < static_cast<int>(kRetryDelaysSec.size()) &&
+                          auto_reconnect_enabled();
+    if (eligible) {
+        scheduleRetry();
+        return;
+    }
+    if (retry_attempt_ > 0) {
+        status_text_ = QStringLiteral("自动重连失败");
+        feedNotice(QStringLiteral("\x1b[90m[自动重连已停止，按 Enter 重试]\x1b[0m"));
+    } else if (was_connected) {
+        feedNotice(QStringLiteral("\x1b[90m[按 Enter 重新连接]\x1b[0m"));
+    }
+    emit statusChanged();
+}
+
+void TerminalTab::handleCleanDisconnect() {
+    // Remote side closed the shell (`exit`, logout): not an outage, never auto-retry.
+    const bool was_connected = ever_connected_;
+    ever_connected_ = false;
+    state_ = ssh::SshState::Disconnected;
+    status_text_ = state_display_text(state_);
+    if (was_connected) {
+        resetRemoteModes();
+        feedNotice(QStringLiteral("\x1b[90m[会话已结束，按 Enter 重新连接]\x1b[0m"));
+    }
+    emit statusChanged();
+}
+
+void TerminalTab::scheduleRetry() {
+    retry_remaining_sec_ = kRetryDelaysSec[static_cast<std::size_t>(retry_attempt_)];
+    ++retry_attempt_;
+    feedNotice(QStringLiteral("\x1b[90m[%1 秒后自动重连（第 %2/%3 次），按 Enter 立即重连]\x1b[0m")
+                   .arg(retry_remaining_sec_)
+                   .arg(retry_attempt_)
+                   .arg(kRetryDelaysSec.size()));
+    status_text_ = QStringLiteral("%1 秒后重连").arg(retry_remaining_sec_);
+    retry_timer_.start();
+    emit statusChanged();
+}
+
+void TerminalTab::retryTick() {
+    if (--retry_remaining_sec_ > 0) {
+        status_text_ = QStringLiteral("%1 秒后重连").arg(retry_remaining_sec_);
+        emit statusChanged();
+        return;
+    }
+    retry_timer_.stop();
+    disconnectSession();
+    beginSession();
+}
+
+void TerminalTab::noteOutput() {
+    // Hot path: one atomic load while on screen, at most one queued call per burst otherwise.
+    if (shown_.load(std::memory_order_relaxed) ||
+        activity_post_pending_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    QMetaObject::invokeMethod(
+        this,
+        [this]() {
+            activity_post_pending_.store(false, std::memory_order_release);
+            if (!shown_.load(std::memory_order_relaxed) && !activity_) {
+                activity_ = true;
+                emit activityChanged();
+            }
+        },
+        Qt::QueuedConnection);
+}
+
+void TerminalTab::setShown(bool shown) {
+    shown_.store(shown, std::memory_order_relaxed);
+    if (shown && activity_) {
+        activity_ = false;
+        emit activityChanged();
+    }
+}
+
+void TerminalTab::stopAutoReconnect() {
+    if (retry_timer_.isActive()) {
+        retry_timer_.stop();
         emit statusChanged();
     }
+}
+
+void TerminalTab::resetRemoteModes() {
+    // The remote app (vim, htop, tmux) died mid-flight: leave the alternate screen and drop
+    // mouse / bracketed-paste / cursor-key modes so the next shell starts from a sane state.
+    static constexpr char kReset[] =
+        "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[!p\x1b[0m\x1b[?25h";
+    screen_.feed(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(kReset),
+                                               sizeof(kReset) - 1));
+}
+
+void TerminalTab::feedNotice(const QString& text) {
+    const QByteArray bytes = (QStringLiteral("\r\n") + text + QStringLiteral("\r\n")).toUtf8();
+    screen_.feed(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.constData()),
+                                               static_cast<std::size_t>(bytes.size())));
 }
 
 void TerminalTab::reconnect() {
@@ -253,6 +404,14 @@ void TerminalTab::disconnectSession() {
 }
 
 void TerminalTab::sendBytes(std::span<const std::uint8_t> bytes) {
+    // Enter on a dead SSH tab reconnects (skips any countdown). Only for keyboard input on the
+    // GUI thread; terminal replies generated while feeding come from worker threads.
+    if (backend_ == BackendKind::Ssh && bytes.size() == 1 && bytes[0] == '\r' &&
+        (state_ == ssh::SshState::Disconnected || state_ == ssh::SshState::Error) &&
+        QThread::currentThread() == thread()) {
+        reconnect();
+        return;
+    }
     if (backend_ == BackendKind::LocalConPty) {
         conpty_session_.write(bytes);
     } else {

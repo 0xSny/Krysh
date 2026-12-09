@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <QSettings>
 #include <QStandardPaths>
 #include <sodium.h>
 
@@ -195,12 +196,15 @@ void VaultController::lockVault() {
     pending_recovery_key_.clear();
     store_.reset();
     hosts_.clear();
+    groups_.clear();
+    group_names_.clear();
     ssh_keys_.clear();
     known_hosts_.clear();
     snippets_.clear();
     scripts_.clear();
     port_forwards_.clear();
     emit hostsChanged();
+    emit groupsChanged();
     emit sshKeysChanged();
     emit knownHostsChanged();
     emit snippetsChanged();
@@ -280,6 +284,21 @@ bool VaultController::saveHost(const QVariantMap& hostMap) {
     if (hostMap.contains(QStringLiteral("pinned"))) {
         host.pinned = hostMap.value(QStringLiteral("pinned")).toBool();
     }
+    bool groupsTouched = false;
+    if (hostMap.contains(QStringLiteral("groupName"))) {
+        const QString groupName = hostMap.value(QStringLiteral("groupName")).toString().trimmed();
+        if (groupName.isEmpty()) {
+            host.group_id.reset();
+        } else {
+            const auto before = groups_.size();
+            auto gid = ensureGroupId(groupName);
+            if (!gid) {
+                return false;
+            }
+            host.group_id = *gid;
+            groupsTouched = groups_.size() != before;
+        }
+    }
 
     auto res = store_->put_host(
         host, existing_opt ? std::optional<std::string_view>(*existing_opt) : std::nullopt);
@@ -287,8 +306,94 @@ bool VaultController::saveHost(const QVariantMap& hostMap) {
         setLastError(QString::fromStdString(res.error().message));
         return false;
     }
+    if (groupsTouched) {
+        refreshGroups();
+    }
     refreshHosts();
     return true;
+}
+
+std::optional<std::string> VaultController::ensureGroupId(const QString& name) {
+    auto list_res = store_->list_groups(false);
+    if (!list_res) {
+        setLastError(QString::fromStdString(list_res.error().message));
+        return std::nullopt;
+    }
+    for (const auto& g : *list_res) {
+        if (QString::fromStdString(g.data.name).compare(name, Qt::CaseInsensitive) == 0) {
+            return g.meta.id;
+        }
+    }
+    model::GroupEntity group;
+    group.name = name.toStdString();
+    auto put_res = store_->put_group(group);
+    if (!put_res) {
+        setLastError(QString::fromStdString(put_res.error().message));
+        return std::nullopt;
+    }
+    refreshGroups();
+    return put_res->meta.id;
+}
+
+bool VaultController::setHostPinned(const QString& hostId, bool pinned) {
+    if (!store_) {
+        return false;
+    }
+    auto host_res = store_->get_host(hostId.toStdString());
+    if (!host_res) {
+        setLastError(QString::fromStdString(host_res.error().message));
+        return false;
+    }
+    if (host_res->data.pinned == pinned) {
+        return true;
+    }
+    model::HostEntity host = host_res->data;
+    host.pinned = pinned;
+    auto res = store_->put_host(host, std::string_view(host_res->meta.id));
+    if (!res) {
+        setLastError(QString::fromStdString(res.error().message));
+        return false;
+    }
+    refreshHosts();
+    return true;
+}
+
+void VaultController::markHostUsed(const QString& hostId) {
+    if (hostId.isEmpty()) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QSettings(QStringLiteral("Krysh"), QStringLiteral("Krysh"))
+        .setValue(QStringLiteral("hostLastUsed/") + hostId, now);
+    for (auto& v : hosts_) {
+        QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("id")).toString() == hostId) {
+            m.insert(QStringLiteral("lastUsedMs"), now);
+            v = m;
+            emit hostsChanged();
+            return;
+        }
+    }
+}
+
+void VaultController::refreshGroups() {
+    groups_.clear();
+    group_names_.clear();
+    if (store_) {
+        if (auto list_res = store_->list_groups(false); list_res) {
+            for (const auto& g : *list_res) {
+                const QString id = QString::fromStdString(g.meta.id);
+                const QString name = QString::fromStdString(g.data.name);
+                group_names_.insert(id, name);
+                QVariantMap m;
+                m.insert(QStringLiteral("id"), id);
+                m.insert(QStringLiteral("name"), name);
+                m.insert(QStringLiteral("sortOrder"), static_cast<int>(g.data.sort_order));
+                groups_.append(m);
+            }
+        }
+    }
+    emit groupsChanged();
 }
 
 bool VaultController::deleteHost(const QString& hostId) {
@@ -505,6 +610,7 @@ bool VaultController::trustHostKey(const QString& host,
 }
 
 void VaultController::refreshAll() {
+    refreshGroups();
     refreshHosts();
     refreshSshKeys();
     refreshKnownHosts();
@@ -695,6 +801,8 @@ void VaultController::refreshHosts() {
         emit hostsChanged();
         return;
     }
+    QSettings usage(QStringLiteral("Krysh"), QStringLiteral("Krysh"));
+    usage.beginGroup(QStringLiteral("hostLastUsed"));
     for (const auto& item : *list_res) {
         QVariantMap m;
         m.insert(QStringLiteral("id"), QString::fromStdString(item.meta.id));
@@ -714,6 +822,14 @@ void VaultController::refreshHosts() {
         m.insert(QStringLiteral("notes"),
                  item.data.notes ? QString::fromStdString(*item.data.notes) : QString());
         m.insert(QStringLiteral("pinned"), item.data.pinned);
+        const QString groupId =
+            item.data.group_id ? QString::fromStdString(*item.data.group_id) : QString();
+        // A host whose group was deleted on another device simply shows up as ungrouped.
+        const bool groupKnown = !groupId.isEmpty() && group_names_.contains(groupId);
+        m.insert(QStringLiteral("groupId"), groupKnown ? groupId : QString());
+        m.insert(QStringLiteral("groupName"), groupKnown ? group_names_.value(groupId) : QString());
+        m.insert(QStringLiteral("lastUsedMs"),
+                 usage.value(QString::fromStdString(item.meta.id), 0).toLongLong());
         hosts_.append(m);
     }
     emit hostsChanged();

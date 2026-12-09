@@ -15,6 +15,29 @@ SessionManager::SessionManager(VaultController* vault, QObject* parent)
     theme_id_ = settings.value(QStringLiteral("terminal/themeId"),
                                QStringLiteral("liquid_glass_light")).toString();
     font_size_ = std::clamp(settings.value(QStringLiteral("terminal/fontSize"), 10).toInt(), 8, 28);
+    auto_reconnect_ = settings.value(QStringLiteral("terminal/autoReconnect"), true).toBool();
+    connect(this, &SessionManager::activeTabChanged, this, &SessionManager::syncTabVisibility);
+    connect(this, &SessionManager::splitChanged, this, &SessionManager::syncTabVisibility);
+    connect(this, &SessionManager::tabsChanged, this, &SessionManager::syncTabVisibility);
+}
+
+void SessionManager::syncTabVisibility() {
+    const QObject* primary = activeTab();
+    const QObject* secondary = secondaryTab();
+    for (TerminalTab* tab : tabs_) {
+        tab->setShown(tab == primary || tab == secondary);
+    }
+}
+
+void SessionManager::setAutoReconnect(bool on) {
+    if (auto_reconnect_ == on) return;
+    auto_reconnect_ = on;
+    QSettings(QStringLiteral("Krysh"), QStringLiteral("Krysh"))
+        .setValue(QStringLiteral("terminal/autoReconnect"), on);
+    if (!on) {
+        for (TerminalTab* tab : tabs_) tab->stopAutoReconnect();
+    }
+    emit autoReconnectChanged();
 }
 
 SessionManager::~SessionManager() {
@@ -271,6 +294,7 @@ bool SessionManager::connectHost(const QString& hostId, const QString& overrideP
     std::reverse(cfg.jump_hosts.begin(), cfg.jump_hosts.end());
 
     launchTab(QString::fromStdString(h.label), std::move(cfg));
+    vault_->markHostUsed(hostId);
     return true;
 }
 
@@ -417,6 +441,7 @@ void SessionManager::closeTab(int index) {
         }
     }
     tab->disconnect(this);
+    tab->stopAutoReconnect();
     tab->cancelHostKeyPrompt();
     tab->setParent(nullptr);
 
@@ -473,6 +498,7 @@ void SessionManager::closeAllTabs() {
     pruneFinishedReapers();
     for (TerminalTab* tab : doomed) {
         tab->disconnect(this);
+        tab->stopAutoReconnect();
         tab->cancelHostKeyPrompt();
         tab->setParent(nullptr);
     }

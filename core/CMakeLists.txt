@@ -19,6 +19,7 @@ add_library(krysh_core STATIC
   src/ssh/port_forward.cpp
   src/ssh/ssh_key_utils.cpp
   src/ssh/ssh_exec.cpp
+  src/ssh/ssh_config_import.cpp
   src/c_api.cpp
 )
 
@@ -77,6 +78,7 @@ if(KRYSH_BUILD_TESTS)
     tests/test_ssh_known_hosts.cpp
     tests/test_port_forward.cpp
     tests/test_ssh_key_and_script.cpp
+    tests/test_ssh_config_import.cpp
   )
 
   target_link_libraries(krysh_core_tests

@@ -26,6 +26,7 @@ class SessionManager final : public QObject {
     Q_PROPERTY(bool broadcastInput READ broadcastInput WRITE setBroadcastInput NOTIFY broadcastChanged)
     Q_PROPERTY(QString themeId READ themeId WRITE setThemeId NOTIFY themeChanged)
     Q_PROPERTY(int fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged)
+    Q_PROPERTY(bool autoReconnect READ autoReconnect WRITE setAutoReconnect NOTIFY autoReconnectChanged)
 
 public:
     explicit SessionManager(VaultController* vault, QObject* parent = nullptr);
@@ -55,6 +56,8 @@ public:
 
     [[nodiscard]] int fontSize() const noexcept { return font_size_; }
     void setFontSize(int size);
+    [[nodiscard]] bool autoReconnect() const noexcept { return auto_reconnect_; }
+    void setAutoReconnect(bool on);
 
     void dispatchInput(TerminalTab* sourceTab, std::span<const std::uint8_t> bytes);
 
@@ -84,6 +87,7 @@ signals:
     void broadcastChanged();
     void themeChanged();
     void fontSizeChanged();
+    void autoReconnectChanged();
     void errorOccurred(const QString& message);
     void hostKeyVerificationRequested(const QString& tabId,
                                       int status,
@@ -111,6 +115,7 @@ private:
 
     void launchTab(const QString& title, ssh::SshConnectConfig config);
     void pruneFinishedReapers();
+    void syncTabVisibility();
     [[nodiscard]] std::vector<model::KnownHostEntity> snapshotKnownHosts() const;
 
     VaultController* vault_ = nullptr;
@@ -123,6 +128,7 @@ private:
     bool broadcast_input_ = false;
     QString theme_id_ = QStringLiteral("liquid_glass_light");
     int font_size_ = 10;
+    bool auto_reconnect_ = true;
     QList<PendingHostKey> pending_verifications_;
 };
 

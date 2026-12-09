@@ -29,6 +29,13 @@ public:
         std::vector<TerminalLine> lines;
     };
 
+    /// One search hit: logical line (0 = oldest scrollback line) and cell columns [start_col, end_col).
+    struct SearchMatch {
+        int line = 0;
+        int start_col = 0;
+        int end_col = 0;
+    };
+
     using OutputCallback = std::function<void(std::span<const std::uint8_t>)>;
 
     explicit TerminalScreen(int cols = 80,
@@ -69,6 +76,12 @@ public:
                                            int start_col,
                                            int end_line,
                                            int end_col) const;
+
+    /// Finds every occurrence of `needle` across scrollback and the live screen, oldest first.
+    /// Matching is per physical line; case folding applies to ASCII only. At most `max_matches`.
+    [[nodiscard]] std::vector<SearchMatch> find_all(std::string_view needle,
+                                                    bool case_sensitive,
+                                                    std::size_t max_matches = 5000) const;
 
     /// Encodes a key press or UTF-8 text input into VT escape bytes for SSH stdin.
     [[nodiscard]] std::vector<std::uint8_t> encode_key(KeyCode key,

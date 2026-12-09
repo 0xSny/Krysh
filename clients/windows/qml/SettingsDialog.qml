@@ -15,6 +15,8 @@ Dialog {
     signal requestOpenCloudSync()
     signal requestExportBundle()
     signal requestImportBundle()
+    signal requestImportSsh()
+    signal requestImportSshFrom()
 
     Overlay.modal: Rectangle {
         color: Qt.rgba(0.06, 0.09, 0.14, 0.24)
@@ -135,6 +137,50 @@ Dialog {
                         onClicked: sessionManager.fontSize = sessionManager.fontSize + 1
                     }
                 }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        text: "断线自动重连"
+                        font.family: Theme.fontSans
+                        font.pixelSize: 12
+                        color: Theme.textSecondary
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: "网络中断后按 2/4/8/15/30 秒退避重试"
+                        font.family: Theme.fontSans
+                        font.pixelSize: 11
+                        color: Theme.textMuted
+                    }
+                    Switch {
+                        id: autoReconnectSwitch
+                        checked: sessionManager.autoReconnect
+                        onToggled: sessionManager.autoReconnect = checked
+                        padding: 0
+                        indicator: Rectangle {
+                            implicitWidth: 36
+                            implicitHeight: 20
+                            radius: 10
+                            color: autoReconnectSwitch.checked ? Theme.accent : Theme.surfaceHover
+                            border.width: 1
+                            border.color: autoReconnectSwitch.checked ? Theme.accent : Theme.borderGlass
+                            Behavior on color { ColorAnimation { duration: 120 } }
+                            Rectangle {
+                                width: 16
+                                height: 16
+                                radius: 8
+                                y: 2
+                                x: autoReconnectSwitch.checked ? parent.width - width - 2 : 2
+                                color: "#FFFFFF"
+                                Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                            }
+                        }
+                        contentItem: Item {}
+                    }
+                }
             }
         }
 
@@ -237,6 +283,61 @@ Dialog {
                         onClicked: {
                             root.close()
                             root.requestImportBundle()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section: import an existing OpenSSH setup
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: importCol.implicitHeight + 20
+            radius: Theme.radiusMd
+            color: Qt.rgba(1.0, 1.0, 1.0, 0.55)
+            border.width: 1
+            border.color: Theme.borderSubtle
+
+            ColumnLayout {
+                id: importCol
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 8
+
+                Text {
+                    text: "导入现有 SSH 配置"
+                    font.family: Theme.fontSans
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                    color: Theme.textPrimary
+                }
+                Text {
+                    text: "读取 ~/.ssh 下的 config（主机、端口、用户、ProxyJump）、私钥和 known_hosts，已存在的条目会自动跳过。"
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    font.family: Theme.fontSans
+                    font.pixelSize: 11
+                    color: Theme.textSecondary
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    GlassButton {
+                        text: "从 ~/.ssh 导入"
+                        Layout.fillWidth: true
+                        implicitHeight: 30
+                        onClicked: {
+                            root.close()
+                            root.requestImportSsh()
+                        }
+                    }
+                    GlassButton {
+                        text: "选择其他目录…"
+                        Layout.fillWidth: true
+                        implicitHeight: 30
+                        onClicked: {
+                            root.close()
+                            root.requestImportSshFrom()
                         }
                     }
                 }

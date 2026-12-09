@@ -144,6 +144,37 @@ inline void wipe_connect_config_secrets(SshConnectConfig& cfg) {
     }
 }
 
+/// Makes a silently dead peer (Wi-Fi switch, sleep, NAT drop) surface as a socket error within
+/// ~half a minute instead of the OS default of minutes: TCP keepalive probes while idle, and a cap
+/// on retransmission time while SSH keepalives / user input are unacknowledged.
+inline void apply_dead_peer_detection(SocketHandle s) {
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof(on));
+#if defined(TCP_KEEPIDLE)
+    int idle = 20;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, reinterpret_cast<const char*>(&idle), sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    int idle = 20;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, reinterpret_cast<const char*>(&idle), sizeof(idle));
+#endif
+#if defined(TCP_KEEPINTVL)
+    int intvl = 5;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, reinterpret_cast<const char*>(&intvl), sizeof(intvl));
+#endif
+#if defined(TCP_KEEPCNT)
+    int cnt = 4;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, reinterpret_cast<const char*>(&cnt), sizeof(cnt));
+#endif
+#if defined(_WIN32) && defined(TCP_MAXRT)
+    int maxrt = 30;  // seconds
+    setsockopt(s, IPPROTO_TCP, TCP_MAXRT, reinterpret_cast<const char*>(&maxrt), sizeof(maxrt));
+#elif defined(TCP_USER_TIMEOUT)
+    unsigned int user_timeout_ms = 30000;
+    setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, reinterpret_cast<const char*>(&user_timeout_ms),
+               sizeof(user_timeout_ms));
+#endif
+}
+
 inline Result<SocketHandle> connect_tcp_interruptible(const std::string& host,
                                                       std::uint16_t port,
                                                       int timeout_ms,
@@ -172,6 +203,7 @@ inline Result<SocketHandle> connect_tcp_interruptible(const std::string& host,
         int nodelay = 1;
         setsockopt(candidate, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
                    sizeof(nodelay));
+        apply_dead_peer_detection(candidate);
 
         if (!set_nonblocking(candidate, true)) {
             close_socket(candidate);

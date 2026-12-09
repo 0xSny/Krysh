@@ -53,6 +53,7 @@ Dialog {
         jumpHostIdValue = ""
         passField.text = ""
         notesField.text = ""
+        groupField.text = ""
         rebuildJumpModel()
         open()
     }
@@ -73,6 +74,7 @@ Dialog {
         jumpHostIdValue = hostObj.jumpHostId || ""
         passField.text = ""
         notesField.text = hostObj.notes || ""
+        groupField.text = hostObj.groupName || ""
         rebuildJumpModel()
         if (jumpCombo.currentIndex <= 0) {
             jumpHostIdValue = ""
@@ -111,7 +113,7 @@ Dialog {
             GlassTextField {
                 id: labelField
                 Layout.fillWidth: true
-                placeholderText: "例如：东京生产节点"
+                placeholderText: "例如：东京生产节点（留空则使用主机地址）"
                 font.family: Theme.fontSans
             }
 
@@ -217,6 +219,51 @@ Dialog {
                 onActivated: jumpHostIdValue = currentValue
             }
 
+            Text { text: "分组"; Layout.preferredWidth: 76; Layout.alignment: Qt.AlignTop; Layout.topMargin: 9; font.family: Theme.fontSans; font.pixelSize: 13; color: Theme.textSecondary }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                GlassTextField {
+                    id: groupField
+                    Layout.fillWidth: true
+                    placeholderText: "可选，例如：生产环境（不存在会自动创建）"
+                    font.family: Theme.fontSans
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    visible: vaultController.groups.length > 0
+                    Repeater {
+                        model: vaultController.groups
+                        delegate: Rectangle {
+                            required property var modelData
+                            readonly property bool chosen: groupField.text.trim().toLowerCase() === (modelData.name || "").toLowerCase()
+                            width: chipText.implicitWidth + 16
+                            height: 22
+                            radius: 11
+                            color: chosen ? Theme.accentSoft : (chipMouse.containsMouse ? Theme.surfaceHover : "transparent")
+                            border.width: 1
+                            border.color: chosen ? Theme.accent : Theme.borderSubtle
+                            Text {
+                                id: chipText
+                                anchors.centerIn: parent
+                                text: modelData.name
+                                font.family: Theme.fontSans
+                                font.pixelSize: 11
+                                color: chosen ? Theme.accent : Theme.textSecondary
+                            }
+                            MouseArea {
+                                id: chipMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: groupField.text = parent.chosen ? "" : modelData.name
+                            }
+                        }
+                    }
+                }
+            }
+
             Text { text: "备注"; Layout.preferredWidth: 76; Layout.alignment: Qt.AlignVCenter; font.family: Theme.fontSans; font.pixelSize: 13; color: Theme.textSecondary }
             GlassTextField {
                 id: notesField
@@ -253,7 +300,8 @@ Dialog {
                         sshKeyId: selectedKeyId,
                         jumpHostId: selectedJumpId,
                         password: passField.text,
-                        notes: notesField.text
+                        notes: notesField.text,
+                        groupName: groupField.text
                     })
                     if (ok) {
                         root.close()

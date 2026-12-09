@@ -71,6 +71,7 @@ Dialog {
             Item { Layout.fillWidth: true }
             GlassButton {
                 text: "取消"
+                visible: root.pendingAction !== null
                 onClicked: root.close()
             }
             GlassButton {

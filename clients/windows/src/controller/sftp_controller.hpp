@@ -28,6 +28,8 @@ class SftpController final : public QObject {
     Q_PROPERTY(QVariantList remoteEntries READ remoteEntries NOTIFY remoteChanged)
     Q_PROPERTY(double transferProgress READ transferProgress NOTIFY progressChanged)
     Q_PROPERTY(QString transferText READ transferText NOTIFY progressChanged)
+    Q_PROPERTY(bool transferring READ transferring NOTIFY progressChanged)
+    Q_PROPERTY(int queuedTransfers READ queuedTransfers NOTIFY progressChanged)
 
 public:
     explicit SftpController(VaultController* vault, QObject* parent = nullptr);
@@ -43,6 +45,9 @@ public:
     [[nodiscard]] QVariantList remoteEntries() const { return remote_entries_; }
     [[nodiscard]] double transferProgress() const noexcept { return transfer_progress_; }
     [[nodiscard]] QString transferText() const { return transfer_text_; }
+    [[nodiscard]] bool transferring() const noexcept { return batches_pending_ > 0; }
+    /// Files still to transfer across all queued batches (current one included).
+    [[nodiscard]] int queuedTransfers() const noexcept { return files_remaining_; }
 
     Q_INVOKABLE void setLocalPath(const QString& path);
     Q_INVOKABLE void localGoUp();
@@ -59,6 +64,23 @@ public:
     Q_INVOKABLE void makeRemoteDir(const QString& dirName);
     Q_INVOKABLE void deleteRemoteEntry(const QString& remoteFullPath, bool isDir);
 
+    // Batch operations. Directories are transferred / deleted recursively; symlinks are never
+    // followed. Transfers queue up; browsing jumps ahead of a running batch between files.
+    Q_INVOKABLE void uploadPaths(const QStringList& localPathsOrUrls);
+    Q_INVOKABLE void downloadItems(const QVariantList& remoteItems);  // {fullPath, name, isDir, isSymlink}
+    Q_INVOKABLE void cancelTransfers();
+    Q_INVOKABLE void renameRemote(const QString& remoteFullPath, const QString& newName);
+    Q_INVOKABLE void deleteRemoteItems(const QVariantList& remoteItems);
+    /// Downloads to a private temp folder and opens with the default app (never executables).
+    Q_INVOKABLE void openRemoteFile(const QVariantMap& remoteItem);
+
+    Q_INVOKABLE void makeLocalDir(const QString& dirName);
+    Q_INVOKABLE bool renameLocal(const QString& fullPath, const QString& newName);
+    /// Moves to the Recycle Bin (recoverable), never a hard delete.
+    Q_INVOKABLE void trashLocalItems(const QStringList& fullPaths);
+    Q_INVOKABLE void openLocal(const QString& fullPath);
+    Q_INVOKABLE void revealLocal(const QString& fullPath);
+
     Q_INVOKABLE void resolveHostKeyVerification(bool accept, bool saveToVault);
 
 signals:
@@ -67,6 +89,7 @@ signals:
     void remoteChanged();
     void progressChanged();
     void errorOccurred(const QString& message);
+    void notice(const QString& message);
     void hostKeyVerificationNeeded(int status,
                                    const QString& host,
                                    int port,
@@ -76,8 +99,20 @@ signals:
                                    const QString& expectedFingerprintSha256);
 
 private:
-    void enqueueTask(std::function<void()> task);
+    struct TransferJob {
+        bool upload = true;
+        QString src;
+        QString dst;
+        bool is_dir = false;  // create the directory, nothing to copy
+        std::uint64_t size = 0;
+        QString display;
+    };
+    void enqueueTask(std::function<void()> task, bool priority = false);
     void workerLoop();
+    void runPriorityTasks();  // worker thread, between files of a batch
+    void enqueueBatch(bool upload, std::function<std::vector<TransferJob>(QStringList&)> expand,
+                      QString refreshAfter, std::function<void()> onSuccess = {});
+    void finishWorkerOp(const QString& error, bool refreshRemoteAfter, bool refreshLocalAfter);
     void setBusy(bool b, const QString& status = {});
     void postProgress(double ratio, const QString& text);
 
@@ -96,12 +131,17 @@ private:
 
     double transfer_progress_ = 0.0;
     QString transfer_text_;
+    int batches_pending_ = 0;  // GUI thread
+    int files_remaining_ = 0;  // GUI thread
+    std::mutex batch_tokens_mutex_;
+    std::vector<std::shared_ptr<std::atomic<bool>>> batch_tokens_;
 
     std::atomic<bool> stop_worker_{false};
     std::shared_ptr<std::atomic<bool>> active_cancel_;
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::deque<std::function<void()>> task_queue_;
+    std::deque<std::function<void()>> priority_queue_;
     std::thread worker_thread_;
 
     std::mutex hk_mutex_;

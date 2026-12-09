@@ -25,6 +25,10 @@ class TerminalCanvasItem : public QQuickPaintedItem, public terminal::ITerminalR
     Q_PROPERTY(int fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged)
     Q_PROPERTY(int scrollOffset READ scrollOffset NOTIFY scrollChanged)
     Q_PROPERTY(int maxScrollOffset READ maxScrollOffset NOTIFY scrollChanged)
+    Q_PROPERTY(int searchMatchCount READ searchMatchCount NOTIFY searchChanged)
+    Q_PROPERTY(int searchCurrentIndex READ searchCurrentIndex NOTIFY searchChanged)
+    Q_PROPERTY(bool searchActive READ searchActive NOTIFY searchChanged)
+    Q_PROPERTY(QString hoveredLink READ hoveredLink NOTIFY hoveredLinkChanged)
 
 public:
     explicit TerminalCanvasItem(QQuickItem* parent = nullptr);
@@ -54,6 +58,15 @@ public:
     Q_INVOKABLE void pasteClipboard();
     Q_INVOKABLE void scrollToBottom();
 
+    // Scrollback search. `searchPrevious` walks towards older output, `searchNext` towards newer.
+    Q_INVOKABLE void setSearch(const QString& query, bool caseSensitive);
+    Q_INVOKABLE void searchNext();
+    Q_INVOKABLE void searchPrevious();
+    Q_INVOKABLE void clearSearch();
+    [[nodiscard]] int searchMatchCount() const noexcept { return static_cast<int>(matches_.size()); }
+    [[nodiscard]] int searchCurrentIndex() const noexcept { return current_match_; }
+    [[nodiscard]] bool searchActive() const noexcept { return !search_query_.isEmpty(); }
+
     // ITerminalRenderer (called from SSH worker thread via TerminalScreen::feed)
     void on_screen_damaged(std::span<const int> dirty_rows) override;
     void on_scrollback_changed(int total_scrollback_lines) override;
@@ -62,13 +75,17 @@ public:
     void on_bell() override;
     void request_full_repaint() override;
 
+    [[nodiscard]] QString hoveredLink() const { return hover_link_url_; }
+
 signals:
+    void hoveredLinkChanged();
     void tabChanged();
     void sessionManagerChanged();
     void paneIndexChanged();
     void themeChanged();
     void fontSizeChanged();
     void scrollChanged();
+    void searchChanged();
 
 protected:
     void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
@@ -81,6 +98,9 @@ protected:
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void hoverMoveEvent(QHoverEvent* event) override;
+    void hoverLeaveEvent(QHoverEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
 
 private:
@@ -90,6 +110,9 @@ private:
     void rebuildFonts();
     void clearSelection();
     void sendInput(std::span<const std::uint8_t> bytes);
+    void recomputeSearch(bool keepPosition);
+    void revealCurrentMatch();
+    void searchStep(int delta);
     void ensureBackbuffer();
     void renderRowsToBackbuffer(const std::vector<int>& rows);
     void repaintAllBackbuffer();
@@ -129,8 +152,28 @@ private:
 
     QString preedit_text_;
 
+    QString search_query_;
+    bool search_case_sensitive_ = false;
+    std::vector<terminal::TerminalScreen::SearchMatch> matches_;
+    int current_match_ = -1;  // index into matches_, -1 when none
+    QTimer search_refresh_timer_;
+
     bool selecting_ = false;
     bool has_selection_ = false;
+
+    // URL under the mouse (visible rows only, soft-wrapped rows joined).
+    struct LinkSegment {
+        int line = 0;  // logical line
+        int start_col = 0;
+        int end_col = 0;  // exclusive
+    };
+    void updateHoverLink(const QPointF& pos, bool ctrlDown);
+    void clearHoverLink();
+    void applyLinkCursor(bool ctrlDown);
+    std::vector<LinkSegment> hover_link_segs_;
+    QString hover_link_url_;
+    int hover_cell_row_ = -1;
+    int hover_cell_col_ = -1;
     int sel_start_line_ = 0;
     int sel_start_col_ = 0;
     int sel_end_line_ = 0;

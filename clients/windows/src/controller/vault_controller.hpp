@@ -2,6 +2,7 @@
 
 #include "krysh/storage/vault_store.hpp"
 
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QUrl>
@@ -20,6 +21,7 @@ class VaultController final : public QObject {
     Q_PROPERTY(QString pendingRecoveryKey READ pendingRecoveryKey NOTIFY stateChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     Q_PROPERTY(QVariantList hosts READ hosts NOTIFY hostsChanged)
+    Q_PROPERTY(QVariantList groups READ groups NOTIFY groupsChanged)
     Q_PROPERTY(QVariantList sshKeys READ sshKeys NOTIFY sshKeysChanged)
     Q_PROPERTY(QVariantList knownHosts READ knownHosts NOTIFY knownHostsChanged)
     Q_PROPERTY(QVariantList snippets READ snippets NOTIFY snippetsChanged)
@@ -38,6 +40,7 @@ public:
     [[nodiscard]] QString lastError() const { return last_error_; }
 
     [[nodiscard]] QVariantList hosts() const { return hosts_; }
+    [[nodiscard]] QVariantList groups() const { return groups_; }
     [[nodiscard]] QVariantList sshKeys() const { return ssh_keys_; }
     [[nodiscard]] QVariantList knownHosts() const { return known_hosts_; }
     [[nodiscard]] QVariantList snippets() const { return snippets_; }
@@ -60,6 +63,9 @@ public:
     Q_INVOKABLE bool saveHost(const QVariantMap& hostMap);
     Q_INVOKABLE bool deleteHost(const QString& hostId);
     Q_INVOKABLE bool bindHostToSshKey(const QString& hostId, const QString& sshKeyId);
+    Q_INVOKABLE bool setHostPinned(const QString& hostId, bool pinned);
+    /// Records a connection for the "recent" list. Stored per device (QSettings), never synced.
+    Q_INVOKABLE void markHostUsed(const QString& hostId);
 
     Q_INVOKABLE bool saveSshKey(const QVariantMap& keyMap);
     Q_INVOKABLE bool deleteSshKey(const QString& keyId);
@@ -87,6 +93,8 @@ public:
 
     Q_INVOKABLE QVariantMap exportVaultBundleToFile(const QUrl& fileUrl);
     Q_INVOKABLE QVariantMap importVaultBundleFromFile(const QUrl& fileUrl);
+    /// Imports ~/.ssh (or `dirPath`): config hosts, referenced/default private keys, known_hosts.
+    Q_INVOKABLE QVariantMap importFromSshDirectory(const QString& dirPath = {});
 
     Q_INVOKABLE void refreshAll();
 
@@ -94,6 +102,7 @@ signals:
     void stateChanged();
     void lastErrorChanged();
     void hostsChanged();
+    void groupsChanged();
     void sshKeysChanged();
     void knownHostsChanged();
     void snippetsChanged();
@@ -103,6 +112,9 @@ signals:
 private:
     void setLastError(const QString& msg);
     void refreshHosts();
+    void refreshGroups();
+    /// Resolves a group by (case-insensitive) name, creating it when missing.
+    [[nodiscard]] std::optional<std::string> ensureGroupId(const QString& name);
     void refreshSshKeys();
     void refreshKnownHosts();
     void refreshSnippets();
@@ -117,6 +129,8 @@ private:
     std::unique_ptr<storage::VaultStore> store_;
 
     QVariantList hosts_;
+    QVariantList groups_;
+    QHash<QString, QString> group_names_;
     QVariantList ssh_keys_;
     QVariantList known_hosts_;
     QVariantList snippets_;

@@ -754,6 +754,72 @@ std::string TerminalScreen::extract_text(int start_line,
     return out;
 }
 
+std::vector<TerminalScreen::SearchMatch> TerminalScreen::find_all(std::string_view needle,
+                                                                 bool case_sensitive,
+                                                                 std::size_t max_matches) const {
+    std::vector<SearchMatch> out;
+    if (needle.empty() || max_matches == 0) {
+        return out;
+    }
+    auto fold = [case_sensitive](char ch) -> char {
+        if (!case_sensitive && ch >= 'A' && ch <= 'Z') {
+            return static_cast<char>(ch - 'A' + 'a');
+        }
+        return ch;
+    };
+    std::string pattern(needle);
+    std::transform(pattern.begin(), pattern.end(), pattern.begin(), fold);
+
+    std::lock_guard lock(mutex_);
+    const int sb_count = static_cast<int>(scrollback_.size());
+    const int total_lines = sb_count + rows_;
+
+    std::string text;
+    std::vector<int> byte_col;      // starting cell column of the cell each byte belongs to
+    std::vector<int> byte_col_end;  // exclusive end column of that cell
+    for (int line_idx = 0; line_idx < total_lines && out.size() < max_matches; ++line_idx) {
+        TerminalLine live;
+        const TerminalLine* line = nullptr;
+        if (line_idx < sb_count) {
+            line = &scrollback_[static_cast<std::size_t>(line_idx)];
+        } else {
+            live = read_live_row_locked(line_idx - sb_count);
+            line = &live;
+        }
+
+        text.clear();
+        byte_col.clear();
+        byte_col_end.clear();
+        const int ncols = static_cast<int>(line->cells.size());
+        for (int c = 0; c < ncols; ++c) {
+            const auto& cell = line->cells[static_cast<std::size_t>(c)];
+            if (cell.width == 0) {
+                continue;
+            }
+            const int end = c + std::max<int>(1, cell.width);
+            if (cell.utf8.empty()) {
+                text.push_back(' ');
+                byte_col.push_back(c);
+                byte_col_end.push_back(end);
+            } else {
+                for (char ch : cell.utf8) {
+                    text.push_back(fold(ch));
+                    byte_col.push_back(c);
+                    byte_col_end.push_back(end);
+                }
+            }
+        }
+
+        std::size_t pos = text.find(pattern);
+        while (pos != std::string::npos && out.size() < max_matches) {
+            const std::size_t last = pos + pattern.size() - 1;
+            out.push_back(SearchMatch{line_idx, byte_col[pos], byte_col_end[last]});
+            pos = text.find(pattern, pos + pattern.size());
+        }
+    }
+    return out;
+}
+
 std::vector<std::uint8_t> TerminalScreen::encode_key(KeyCode key,
                                                      KeyModifiers mods,
                                                      std::string_view utf8_text) const {
