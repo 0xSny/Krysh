@@ -28,7 +28,13 @@ jobs:
       - name: Configure & Build krysh-core
         shell: pwsh
         run: |
-          $env:VCPKG_ROOT = "C:\vcpkg"
+          # Fail the step on any non-zero exit code from cmake / ctest / git.
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # The runner's preinstalled C:\vcpkg lacks the builtin-baseline commit, so use a full clone.
+          git clone https://github.com/microsoft/vcpkg.git "$env:RUNNER_TEMP\vcpkg"
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          $env:VCPKG_ROOT = "$env:RUNNER_TEMP\vcpkg"
           cmake --preset windows-msvc-debug
           cmake --build --preset windows-msvc-debug
           ctest --preset windows-msvc-debug --output-on-failure
