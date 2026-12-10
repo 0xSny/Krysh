@@ -28,6 +28,7 @@ build_slice() {
     -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
     -DVCPKG_TARGET_TRIPLET="${triplet}" \
     -DCMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+    -DVCPKG_OVERLAY_PORTS="${IOS_DIR}/vcpkg-ports" \
     -DKRYSH_BUILD_TESTS=OFF \
     -DKRYSH_BUILD_WINDOWS_CLIENT=OFF
 

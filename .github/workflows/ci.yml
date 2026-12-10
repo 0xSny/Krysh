@@ -51,3 +51,10 @@ jobs:
           VCPKG_ROOT=~/vcpkg ./clients/ios/scripts/build_xcframework.sh
           cd clients/ios && xcodegen generate
           xcodebuild -project Krysh.xcodeproj -scheme Krysh -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Dump vcpkg logs on failure
+        if: failure()
+        run: |
+          for f in build/ios-xcframework/*/vcpkg-manifest-install.log ~/vcpkg/buildtrees/*/*.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$f"; tail -n 80 "$f"; echo "::endgroup::"
+          done
