@@ -6,6 +6,8 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
+#include <iterator>
 
 namespace krysh::terminal {
 namespace {
@@ -167,6 +169,60 @@ std::vector<std::uint32_t> decode_utf8_codepoints(std::string_view text) {
     return cps;
 }
 
+void to_render_cell(const VTermScreen* screen, const VTermScreenCell& src, RenderCell& dst) {
+    static_assert(RenderCell::kMaxChars == VTERM_MAX_CHARS_PER_CELL);
+    std::copy(std::begin(src.chars), std::end(src.chars), dst.chars.begin());
+    dst.width = static_cast<std::uint8_t>(std::max(1, static_cast<int>(src.width)));
+    dst.fg = convert_vterm_color(screen, src.fg, true);
+    dst.bg = convert_vterm_color(screen, src.bg, false);
+    dst.attrs.bold = (src.attrs.bold != 0);
+    dst.attrs.italic = (src.attrs.italic != 0);
+    dst.attrs.underline = (src.attrs.underline != 0);
+    dst.attrs.reverse = (src.attrs.reverse != 0);
+    dst.attrs.strike = (src.attrs.strike != 0);
+    dst.attrs.blink = (src.attrs.blink != 0);
+}
+
+// Converts a row of libvterm cells, marking the trailing halves of wide characters.
+template <typename CellAt>
+void fill_render_cells(const VTermScreen* screen, int cols, CellAt&& cell_at, std::vector<RenderCell>& out) {
+    out.resize(static_cast<std::size_t>(cols));
+    VTermScreenCell prev{};
+    bool have_prev = false;
+    for (int c = 0; c < cols;) {
+        RenderCell& dst = out[static_cast<std::size_t>(c)];
+        const VTermScreenCell& src = cell_at(c);
+        // Rows are mostly runs of identical cells (trailing blanks): reuse the last conversion.
+        if (have_prev && src.width == 1 && std::memcmp(&src, &prev, sizeof(VTermScreenCell)) == 0) {
+            dst = out[static_cast<std::size_t>(c - 1)];
+            ++c;
+            continue;
+        }
+        prev = src;
+        have_prev = true;
+        to_render_cell(screen, src, dst);
+        const int w = dst.width;
+        for (int k = 1; k < w && (c + k) < cols; ++k) {
+            RenderCell& cont = out[static_cast<std::size_t>(c + k)];
+            cont.chars.fill(0);
+            cont.width = 0;
+            cont.fg = dst.fg;
+            cont.bg = dst.bg;
+            cont.attrs = dst.attrs;
+        }
+        c += w;
+    }
+}
+
+void append_cell_utf8(const RenderCell& cell, std::string& out) {
+    for (std::uint32_t cp : cell.chars) {
+        if (cp == 0) {
+            break;
+        }
+        append_utf8(cp, out);
+    }
+}
+
 template <typename Ptr>
 struct ScopedPointerReset {
     Ptr*& slot;
@@ -194,6 +250,14 @@ struct VTermBridge {
     static int moverect(VTermRect dest, VTermRect src, void* user) {
         try {
             auto* self = static_cast<TerminalScreen*>(user);
+            const int lines = src.start_row - dest.start_row;
+            const bool full_width = dest.start_col == 0 && src.start_col == 0 &&
+                                    dest.end_col >= self->cols_ && src.end_col >= self->cols_;
+            if (full_width && lines > 0 && dest.start_row == 0 && src.end_row == self->rows_) {
+                // Whole screen scrolled up: renderers can shift their previous frame.
+                self->scroll_up_locked(lines);
+                return 1;
+            }
             const int min_row = std::min(dest.start_row, src.start_row);
             const int max_row = std::max(dest.end_row, src.end_row);
             for (int r = min_row; r < max_row; ++r) {
@@ -302,36 +366,15 @@ struct VTermBridge {
             if (self->max_scrollback_ <= 0) {
                 return 1;
             }
-            TerminalLine line;
-            line.cells.resize(static_cast<std::size_t>(cols));
-            for (int c = 0; c < cols;) {
-                const VTermScreenCell& src = cells[c];
-                const int w = std::max(1, static_cast<int>(src.width));
-                TerminalCell& dst = line.cells[static_cast<std::size_t>(c)];
-                dst.utf8 = cell_chars_to_utf8(src.chars, VTERM_MAX_CHARS_PER_CELL);
-                dst.width = static_cast<std::uint8_t>(w);
-                dst.fg = convert_vterm_color(self->screen_, src.fg, true);
-                dst.bg = convert_vterm_color(self->screen_, src.bg, false);
-                dst.attrs.bold = (src.attrs.bold != 0);
-                dst.attrs.italic = (src.attrs.italic != 0);
-                dst.attrs.underline = (src.attrs.underline != 0);
-                dst.attrs.reverse = (src.attrs.reverse != 0);
-                dst.attrs.strike = (src.attrs.strike != 0);
-                dst.attrs.blink = (src.attrs.blink != 0);
-
-                for (int k = 1; k < w && (c + k) < cols; ++k) {
-                    TerminalCell& cont = line.cells[static_cast<std::size_t>(c + k)];
-                    cont.utf8.clear();
-                    cont.width = 0;
-                    cont.fg = dst.fg;
-                    cont.bg = dst.bg;
-                    cont.attrs = dst.attrs;
-                }
-                c += w;
-            }
+            TerminalScreen::StoredLine line;
             if (static_cast<int>(self->scrollback_.size()) >= self->max_scrollback_) {
+                line = std::move(self->scrollback_.front());  // reuse its cell storage
                 self->scrollback_.pop_front();
             }
+            line.wrapped = false;
+            fill_render_cells(
+                self->screen_, cols,
+                [cells](int c) -> const VTermScreenCell& { return cells[c]; }, line.cells);
             self->scrollback_.push_back(std::move(line));
             if (self->active_events_) {
                 self->active_events_->scrollback_changed = true;
@@ -349,7 +392,7 @@ struct VTermBridge {
             if (self->scrollback_.empty()) {
                 return 0;
             }
-            TerminalLine line = std::move(self->scrollback_.back());
+            TerminalScreen::StoredLine line = std::move(self->scrollback_.back());
             self->scrollback_.pop_back();
             const int copy_cols = std::min(cols, static_cast<int>(line.cells.size()));
             for (int c = 0; c < cols; ++c) {
@@ -360,12 +403,8 @@ struct VTermBridge {
                 cells[c].fg.type = VTERM_COLOR_DEFAULT_FG;
                 cells[c].bg.type = VTERM_COLOR_DEFAULT_BG;
                 if (c < copy_cols) {
-                    const auto& src = line.cells[static_cast<std::size_t>(c)];
-                    const auto cps = decode_utf8_codepoints(src.utf8);
-                    const std::size_t n = std::min<std::size_t>(cps.size(), VTERM_MAX_CHARS_PER_CELL);
-                    for (std::size_t k = 0; k < n; ++k) {
-                        cells[c].chars[k] = cps[k];
-                    }
+                    const RenderCell& src = line.cells[static_cast<std::size_t>(c)];
+                    std::copy(src.chars.begin(), src.chars.end(), std::begin(cells[c].chars));
                     cells[c].width = src.width;
                     cells[c].fg = to_vterm_color(src.fg, true);
                     cells[c].bg = to_vterm_color(src.bg, false);
@@ -443,25 +482,46 @@ TerminalScreen::~TerminalScreen() {
 }
 
 void TerminalScreen::set_renderer(ITerminalRenderer* renderer) {
-    std::lock_guard lock(renderer_mutex_);
-    renderers_.clear();
+    {
+        std::lock_guard lock(renderer_mutex_);
+        renderers_.clear();
+        if (renderer) {
+            renderers_.push_back(renderer);
+        }
+    }
+    std::lock_guard lock(mutex_);
+    damage_.clear();
     if (renderer) {
-        renderers_.push_back(renderer);
+        damage_.push_back(RendererDamage{renderer, std::vector<bool>(static_cast<std::size_t>(rows_)), 0, true});
     }
 }
 
 void TerminalScreen::add_renderer(ITerminalRenderer* renderer) {
     if (!renderer) return;
-    std::lock_guard lock(renderer_mutex_);
-    if (std::find(renderers_.begin(), renderers_.end(), renderer) == renderers_.end()) {
-        renderers_.push_back(renderer);
+    {
+        std::lock_guard lock(renderer_mutex_);
+        if (std::find(renderers_.begin(), renderers_.end(), renderer) == renderers_.end()) {
+            renderers_.push_back(renderer);
+        }
+    }
+    std::lock_guard lock(mutex_);
+    const bool known = std::any_of(damage_.begin(), damage_.end(),
+                                   [renderer](const RendererDamage& d) { return d.renderer == renderer; });
+    if (!known) {
+        damage_.push_back(RendererDamage{renderer, std::vector<bool>(static_cast<std::size_t>(rows_)), 0, true});
     }
 }
 
 void TerminalScreen::remove_renderer(ITerminalRenderer* renderer) {
     if (!renderer) return;
-    std::lock_guard lock(renderer_mutex_);
-    renderers_.erase(std::remove(renderers_.begin(), renderers_.end(), renderer), renderers_.end());
+    {
+        std::lock_guard lock(renderer_mutex_);
+        renderers_.erase(std::remove(renderers_.begin(), renderers_.end(), renderer), renderers_.end());
+    }
+    std::lock_guard lock(mutex_);
+    damage_.erase(std::remove_if(damage_.begin(), damage_.end(),
+                                 [renderer](const RendererDamage& d) { return d.renderer == renderer; }),
+                  damage_.end());
 }
 
 void TerminalScreen::set_output_callback(OutputCallback cb) {
@@ -472,11 +532,37 @@ void TerminalScreen::set_output_callback(OutputCallback cb) {
 void TerminalScreen::mark_row_dirty_locked(int row) {
     if (row >= 0 && row < rows_) {
         dirty_rows_[static_cast<std::size_t>(row)] = true;
+        for (RendererDamage& d : damage_) {
+            if (!d.full) {
+                d.dirty[static_cast<std::size_t>(row)] = true;
+            }
+        }
     }
 }
 
 void TerminalScreen::mark_all_dirty_locked() {
     std::fill(dirty_rows_.begin(), dirty_rows_.end(), true);
+    for (RendererDamage& d : damage_) {
+        d.full = true;
+    }
+}
+
+void TerminalScreen::scroll_up_locked(int lines) {
+    // Legacy row list (take_dirty_rows / on_screen_damaged) keeps its "everything moved" meaning.
+    std::fill(dirty_rows_.begin(), dirty_rows_.end(), true);
+    for (RendererDamage& d : damage_) {
+        if (d.full) {
+            continue;
+        }
+        if (d.scroll_up + lines >= rows_) {
+            d.full = true;
+            continue;
+        }
+        // Rows already damaged move up with their content; the vacated bottom rows are new.
+        std::move(d.dirty.begin() + lines, d.dirty.end(), d.dirty.begin());
+        std::fill(d.dirty.end() - lines, d.dirty.end(), true);
+        d.scroll_up += lines;
+    }
 }
 
 void TerminalScreen::dispatch_events(PendingEvents& events, const OutputCallback& out_cb) const {
@@ -564,6 +650,11 @@ void TerminalScreen::resize(int cols, int rows) {
         cols_ = new_cols;
         rows_ = new_rows;
         dirty_rows_.assign(static_cast<std::size_t>(rows_), true);
+        for (RendererDamage& d : damage_) {
+            d.dirty.assign(static_cast<std::size_t>(rows_), false);
+            d.scroll_up = 0;
+            d.full = true;
+        }
 
         {
             ScopedPointerReset<PendingEvents> guard(active_events_, &events);
@@ -634,6 +725,98 @@ TerminalLine TerminalScreen::read_live_row_locked(int row) const {
     return line;
 }
 
+void TerminalScreen::read_live_render_row_locked(int row,
+                                                 std::vector<RenderCell>& out,
+                                                 bool& wrapped) const {
+    VTermPos pos{};
+    pos.row = row;
+    VTermScreenCell vcell{};
+    fill_render_cells(
+        screen_, cols_,
+        [&](int c) -> const VTermScreenCell& {
+            pos.col = c;
+            vterm_screen_get_cell(screen_, pos, &vcell);
+            return vcell;
+        },
+        out);
+    const VTermLineInfo* linfo = vterm_state_get_lineinfo(vterm_obtain_state(vt_), row);
+    wrapped = (linfo != nullptr && linfo->continuation != 0);
+}
+
+void TerminalScreen::read_visible_render_row_locked(int row, int scroll_offset, RenderRow& out) const {
+    out.row = row;
+    out.wrapped = false;
+    const int sb_count = static_cast<int>(scrollback_.size());
+    const int logical_index = sb_count - std::clamp(scroll_offset, 0, sb_count) + row;
+    if (logical_index < 0) {
+        out.cells.clear();
+    } else if (logical_index < sb_count) {
+        const StoredLine& line = scrollback_[static_cast<std::size_t>(logical_index)];
+        out.cells = line.cells;
+        out.wrapped = line.wrapped;
+    } else {
+        read_live_render_row_locked(logical_index - sb_count, out.cells, out.wrapped);
+    }
+}
+
+TerminalScreen::RenderUpdate TerminalScreen::take_render_update(const ITerminalRenderer* renderer,
+                                                                int scroll_offset,
+                                                                bool force_full) {
+    std::lock_guard lock(mutex_);
+    RenderUpdate up;
+    up.cols = cols_;
+    up.rows = rows_;
+    up.scrollback = static_cast<int>(scrollback_.size());
+    up.cursor = cursor_;
+    if (!vt_ || !screen_) {
+        return up;
+    }
+
+    auto it = std::find_if(damage_.begin(), damage_.end(),
+                           [renderer](const RendererDamage& d) { return d.renderer == renderer; });
+    bool any_change = force_full || it == damage_.end() || it->full || it->scroll_up > 0;
+    if (!any_change) {
+        any_change = std::find(it->dirty.begin(), it->dirty.end(), true) != it->dirty.end();
+    }
+    up.full = force_full || it == damage_.end() || it->full || (scroll_offset > 0 && any_change);
+
+    if (up.full) {
+        up.lines.resize(static_cast<std::size_t>(rows_));
+        for (int r = 0; r < rows_; ++r) {
+            read_visible_render_row_locked(r, scroll_offset, up.lines[static_cast<std::size_t>(r)]);
+        }
+    } else if (any_change) {
+        up.scroll_up = it->scroll_up;
+        for (int r = 0; r < rows_; ++r) {
+            if (it->dirty[static_cast<std::size_t>(r)]) {
+                read_visible_render_row_locked(r, scroll_offset, up.lines.emplace_back());
+            }
+        }
+    }
+    if (it != damage_.end()) {
+        std::fill(it->dirty.begin(), it->dirty.end(), false);
+        it->scroll_up = 0;
+        it->full = false;
+    }
+    return up;
+}
+
+TerminalLine TerminalScreen::to_terminal_line(const StoredLine& stored) {
+    TerminalLine line;
+    line.wrapped = stored.wrapped;
+    line.cells.resize(stored.cells.size());
+    for (std::size_t i = 0; i < stored.cells.size(); ++i) {
+        const RenderCell& src = stored.cells[i];
+        TerminalCell& dst = line.cells[i];
+        append_cell_utf8(src, dst.utf8);
+        dst.width = src.width;
+        dst.fg = src.fg;
+        dst.bg = src.bg;
+        dst.attrs = src.attrs;
+    }
+    return line;
+}
+
 TerminalLine TerminalScreen::snapshot_row(int row, int scroll_offset) const {
     std::lock_guard lock(mutex_);
     if (row < 0 || row >= rows_) {
@@ -646,7 +829,7 @@ TerminalLine TerminalScreen::snapshot_row(int row, int scroll_offset) const {
         return {};
     }
     if (logical_index < sb_count) {
-        return scrollback_[static_cast<std::size_t>(logical_index)];
+        return to_terminal_line(scrollback_[static_cast<std::size_t>(logical_index)]);
     }
     return read_live_row_locked(logical_index - sb_count);
 }
@@ -669,7 +852,7 @@ TerminalScreen::ScreenSnapshot TerminalScreen::snapshot(int scroll_offset) const
         if (logical_index < 0) {
             snap.lines.emplace_back();
         } else if (logical_index < sb_count) {
-            snap.lines.push_back(scrollback_[static_cast<std::size_t>(logical_index)]);
+            snap.lines.push_back(to_terminal_line(scrollback_[static_cast<std::size_t>(logical_index)]));
         } else {
             snap.lines.push_back(read_live_row_locked(logical_index - sb_count));
         }
@@ -698,31 +881,40 @@ std::string TerminalScreen::extract_text(int start_line,
     }
 
     std::string out;
+    std::vector<RenderCell> live_cells;
+    std::string row_text;
     for (int line_idx = sl; line_idx <= el; ++line_idx) {
-        TerminalLine line = (line_idx < sb_count)
-                                ? scrollback_[static_cast<std::size_t>(line_idx)]
-                                : read_live_row_locked(line_idx - sb_count);
-        const int line_cols = static_cast<int>(line.cells.size());
+        const std::vector<RenderCell>* cells = nullptr;
+        bool wrapped = false;
+        if (line_idx < sb_count) {
+            const StoredLine& stored = scrollback_[static_cast<std::size_t>(line_idx)];
+            cells = &stored.cells;
+            wrapped = stored.wrapped;
+        } else {
+            read_live_render_row_locked(line_idx - sb_count, live_cells, wrapped);
+            cells = &live_cells;
+        }
+        const int line_cols = static_cast<int>(cells->size());
         const int from_col = (line_idx == sl) ? std::min(sc, line_cols) : 0;
         const int to_col = (line_idx == el) ? std::min(ec, line_cols) : line_cols;
 
-        std::string row_text;
+        row_text.clear();
         for (int c = from_col; c < to_col; ++c) {
-            const auto& cell = line.cells[static_cast<std::size_t>(c)];
+            const RenderCell& cell = (*cells)[static_cast<std::size_t>(c)];
             if (cell.width == 0) {
                 continue;
             }
-            if (cell.utf8.empty()) {
+            if (cell.chars[0] == 0) {
                 row_text.push_back(' ');
             } else {
-                row_text.append(cell.utf8);
+                append_cell_utf8(cell, row_text);
             }
         }
         while (!row_text.empty() && row_text.back() == ' ') {
             row_text.pop_back();
         }
         out.append(row_text);
-        if (line_idx < el && !line.wrapped) {
+        if (line_idx < el && !wrapped) {
             out.push_back('\n');
         }
     }
@@ -750,34 +942,42 @@ std::vector<TerminalScreen::SearchMatch> TerminalScreen::find_all(std::string_vi
     const int total_lines = sb_count + rows_;
 
     std::string text;
+    std::string cell_utf8;
     std::vector<int> byte_col;      // starting cell column of the cell each byte belongs to
     std::vector<int> byte_col_end;  // exclusive end column of that cell
+    std::vector<RenderCell> live_cells;
     for (int line_idx = 0; line_idx < total_lines && out.size() < max_matches; ++line_idx) {
-        TerminalLine live;
-        const TerminalLine* line = nullptr;
+        const std::vector<RenderCell>* cells = nullptr;
         if (line_idx < sb_count) {
-            line = &scrollback_[static_cast<std::size_t>(line_idx)];
+            cells = &scrollback_[static_cast<std::size_t>(line_idx)].cells;
         } else {
-            live = read_live_row_locked(line_idx - sb_count);
-            line = &live;
+            bool wrapped = false;
+            read_live_render_row_locked(line_idx - sb_count, live_cells, wrapped);
+            cells = &live_cells;
         }
 
         text.clear();
         byte_col.clear();
         byte_col_end.clear();
-        const int ncols = static_cast<int>(line->cells.size());
+        const int ncols = static_cast<int>(cells->size());
         for (int c = 0; c < ncols; ++c) {
-            const auto& cell = line->cells[static_cast<std::size_t>(c)];
+            const RenderCell& cell = (*cells)[static_cast<std::size_t>(c)];
             if (cell.width == 0) {
                 continue;
             }
             const int end = c + std::max<int>(1, cell.width);
-            if (cell.utf8.empty()) {
+            if (cell.chars[0] == 0) {
                 text.push_back(' ');
                 byte_col.push_back(c);
                 byte_col_end.push_back(end);
+            } else if (cell.chars[0] < 0x80U && cell.chars[1] == 0) {
+                text.push_back(fold(static_cast<char>(cell.chars[0])));
+                byte_col.push_back(c);
+                byte_col_end.push_back(end);
             } else {
-                for (char ch : cell.utf8) {
+                cell_utf8.clear();
+                append_cell_utf8(cell, cell_utf8);
+                for (char ch : cell_utf8) {
                     text.push_back(fold(ch));
                     byte_col.push_back(c);
                     byte_col_end.push_back(end);

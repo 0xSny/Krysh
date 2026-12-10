@@ -122,30 +122,45 @@ final class CloudSyncClient {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Pulls every record after `cursor`, following the server's pages (`has_more`) so each
+    /// request stays small; the result is the concatenation of all pages.
     func pull(serverURL: String, token: String, vaultId: String, cursor: String) async throws -> (nextCursor: String, recordsJSON: String) {
         let url = try validatedEndpoint(serverURL: serverURL, path: "/v1/sync/pull")
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "vault_id": vaultId,
-            "cursor": cursor,
-        ])
+        var current = cursor
+        var allRecords: [Any] = []
+        while true {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "vault_id": vaultId,
+                "cursor": current,
+                "limit": 500,
+            ])
 
-        let (data, resp) = try await session.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code),
-              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            let errObj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            throw SyncError.server((errObj["error"] as? String) ?? "拉取云端增量失败 (\(code))")
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                let errObj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                throw SyncError.server((errObj["error"] as? String) ?? "拉取云端增量失败 (\(code))")
+            }
+
+            allRecords.append(contentsOf: (obj["records"] as? [Any]) ?? [])
+            let next = (obj["next_cursor"] as? String) ?? current
+            // Older servers omit has_more and return everything in one response.
+            let hasMore = (obj["has_more"] as? Bool) ?? false
+            let advanced = next != current
+            current = next
+            if !hasMore || !advanced {
+                break
+            }
         }
 
-        let nextCursor = (obj["next_cursor"] as? String) ?? cursor
-        let recordsAny = obj["records"] ?? []
-        let recordsData = try JSONSerialization.data(withJSONObject: recordsAny)
-        return (nextCursor, String(decoding: recordsData, as: UTF8.self))
+        let recordsData = try JSONSerialization.data(withJSONObject: allRecords)
+        return (current, String(decoding: recordsData, as: UTF8.self))
     }
 
     func push(serverURL: String, token: String, vaultId: String, recordsJSON: String) async throws -> (acceptedIds: [String], conflicts: Int, newCursor: String, serverRecordsJSON: String?) {

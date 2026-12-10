@@ -60,6 +60,9 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("Krysh"));
     app.setApplicationVersion(QStringLiteral("0.1.0"));
     app.setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Krysh/assets/krysh_app_icon.png")));
+    // Build the system font-fallback tables off the GUI thread while the app starts, so the
+    // first Chinese character a terminal prints does not stall rendering.
+    krysh::win::TerminalCanvasItem::prewarmFontFallback();
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 

@@ -2,21 +2,15 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Dialog {
+GlassDialog {
     id: root
     required property var sessionManager
     required property var sftpController
     required property var portForwardController
     required property var remoteOpsController
-    modal: true
     closePolicy: Popup.NoAutoClose
-    anchors.centerIn: Overlay.overlay
     width: 500
     padding: 24
-
-    Overlay.modal: Rectangle {
-        color: Qt.rgba(0.06, 0.09, 0.14, 0.24)
-    }
 
     property string sourceKind: "ssh" // "ssh" | "sftp" | "tunnel" | "remoteOps"
     property string tabId: ""

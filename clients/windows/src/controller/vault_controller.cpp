@@ -132,6 +132,52 @@ bool VaultController::restoreFromRemoteHeader(const QString& headerJson,
     return true;
 }
 
+bool VaultController::commitMasterPasswordChange(
+    const storage::VaultStore::PreparedPasswordChange& prepared, const QString& newPassword) {
+    setLastError({});
+    if (!store_) {
+        setLastError(QStringLiteral("Vault 未解锁"));
+        return false;
+    }
+    if (auto res = store_->commit_master_password_change(prepared); !res) {
+        setLastError(QString::fromStdString(res.error().message));
+        return false;
+    }
+    // A remembered credential holding the old password would fail (and be discarded) on the
+    // next start; replace it so auto-unlock keeps working.
+    if (DpapiHelper::hasSecret(dpapi_path_)) {
+        DpapiHelper::saveSecret(dpapi_path_, newPassword);
+    }
+    emit stateChanged();
+    return true;
+}
+
+bool VaultController::adoptRemoteHeader(const QString& headerJson, const QString& newPassword) {
+    setLastError({});
+    if (!store_) {
+        setLastError(QStringLiteral("Vault 未解锁"));
+        return false;
+    }
+    const QByteArray hdr_u8 = headerJson.toUtf8();
+    QByteArray pw_u8 = newPassword.toUtf8();
+    auto res = store_->adopt_remote_header(
+        std::string_view(hdr_u8.constData(), static_cast<std::size_t>(hdr_u8.size())),
+        std::string_view(pw_u8.constData(), static_cast<std::size_t>(pw_u8.size())));
+    if (!pw_u8.isEmpty()) {
+        sodium_memzero(pw_u8.data(), static_cast<std::size_t>(pw_u8.size()));
+        pw_u8.clear();
+    }
+    if (!res) {
+        setLastError(QStringLiteral("新主密码无法解开云端 Vault，或云端数据不属于本机 Vault"));
+        return false;
+    }
+    if (DpapiHelper::hasSecret(dpapi_path_)) {
+        DpapiHelper::saveSecret(dpapi_path_, newPassword);
+    }
+    emit stateChanged();
+    return true;
+}
+
 bool VaultController::unlockWithPassword(const QString& masterPassword, bool rememberWithDpapi) {
     setLastError({});
     QByteArray pw_u8 = masterPassword.toUtf8();

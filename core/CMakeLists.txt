@@ -79,6 +79,7 @@ if(KRYSH_BUILD_TESTS)
     tests/test_port_forward.cpp
     tests/test_ssh_key_and_script.cpp
     tests/test_ssh_config_import.cpp
+    tests/test_ssh_waker.cpp
   )
 
   target_link_libraries(krysh_core_tests

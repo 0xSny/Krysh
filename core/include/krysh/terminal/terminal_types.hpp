@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -45,6 +47,28 @@ struct TerminalCell {
 struct TerminalLine {
     std::vector<TerminalCell> cells;
     bool wrapped = false;
+};
+
+/// Compact, allocation-free cell used for scrollback storage and incremental rendering.
+/// Holds code points instead of UTF-8 so renderers can map straight to glyphs.
+struct RenderCell {
+    static constexpr std::size_t kMaxChars = 6;  // == VTERM_MAX_CHARS_PER_CELL
+    std::array<std::uint32_t, kMaxChars> chars{};  // base + combining marks, 0-terminated
+    std::uint8_t width = 1;  // 0 = continuation cell of wide char, 1 = narrow, 2 = wide
+    CellAttrs attrs{};
+    TerminalColor fg{TerminalColor::Kind::DefaultFg};
+    TerminalColor bg{TerminalColor::Kind::DefaultBg};
+
+    [[nodiscard]] bool blank() const noexcept {
+        return chars[0] == 0 || (chars[0] == U' ' && chars[1] == 0);
+    }
+};
+
+/// One visible row handed to a renderer.
+struct RenderRow {
+    int row = 0;  // visible row index [0, rows)
+    bool wrapped = false;
+    std::vector<RenderCell> cells;
 };
 
 enum class CursorShape : std::uint8_t {

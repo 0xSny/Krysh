@@ -327,6 +327,16 @@ Result<PreloginParams> deserialize_prelogin_params(std::string_view json_text) {
         if (!kdf_res) {
             return std::unexpected(kdf_res.error());
         }
+        // Prelogin parameters come from the (untrusted) sync server and the resulting auth hash
+        // is sent back to it. Accepting weak Argon2id costs would let a malicious server make
+        // the auth hash cheap to brute-force offline and recover the master password, so enforce
+        // the same floor clients use when creating vaults.
+        if (kdf_res->opslimit < crypto_pwhash_OPSLIMIT_INTERACTIVE ||
+            kdf_res->memlimit < crypto_pwhash_MEMLIMIT_INTERACTIVE) {
+            return std::unexpected(Error::make(
+                ErrorCode::StorageCorrupted,
+                "Server-supplied KDF parameters are below the minimum security floor"));
+        }
         params.kdf_params = *kdf_res;
         return params;
     } catch (const std::exception& ex) {

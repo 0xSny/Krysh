@@ -116,7 +116,7 @@ TEST_CASE("deserialize_vault_header rejects out-of-bounds KDF parameters", "[cry
 TEST_CASE("deserialize_prelogin_params derives identical sync auth hash as full header", "[crypto]") {
     const std::string vault_id = krysh::generate_uuid_v7();
     auto created = krysh::crypto::create_vault_keys(vault_id, "PreloginPass!1",
-                                                    krysh::crypto::KdfParams::testing());
+                                                    krysh::crypto::KdfParams::interactive());
     REQUIRE(created.has_value());
 
     const std::string prelogin_json =
@@ -140,4 +140,20 @@ TEST_CASE("deserialize_prelogin_params derives identical sync auth hash as full 
                       "{\"vault_id\":\"" + vault_id +
                       "\",\"salt_b64\":\"AQIDBAUGBwgJCgsMDQ4PEA==\",\"kdf\":{\"algorithm\":\"argon2id13\",\"opslimit\":99,\"memlimit\":67108864}}")
                       .has_value());
+
+    // Reject KDF downgrade from a malicious server (weak params would make the auth hash
+    // that is sent back cheap to brute-force offline).
+    const auto weak = krysh::crypto::KdfParams::testing();
+    for (const auto& [ops, mem] :
+         {std::pair<std::uint64_t, std::size_t>{weak.opslimit, weak.memlimit},
+          std::pair<std::uint64_t, std::size_t>{2, weak.memlimit},
+          std::pair<std::uint64_t, std::size_t>{1, 67108864}}) {
+        const std::string weak_json =
+            "{\"vault_id\":\"" + vault_id +
+            "\",\"salt_b64\":\"AQIDBAUGBwgJCgsMDQ4PEA==\",\"kdf\":{\"algorithm\":\"argon2id13\","
+            "\"opslimit\":" + std::to_string(ops) + ",\"memlimit\":" + std::to_string(mem) + "}}";
+        auto weak_res = krysh::crypto::deserialize_prelogin_params(weak_json);
+        REQUIRE_FALSE(weak_res.has_value());
+        REQUIRE(weak_res.error().code == krysh::ErrorCode::StorageCorrupted);
+    }
 }

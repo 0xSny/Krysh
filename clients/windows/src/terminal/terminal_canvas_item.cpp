@@ -3,6 +3,7 @@
 #include "terminal/session_manager.hpp"
 
 #include <QDesktopServices>
+#include <QElapsedTimer>
 #include <QRegularExpression>
 #include <QUrl>
 #include <QClipboard>
@@ -15,10 +16,15 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QQuickWindow>
+#include <QScreen>
+#include <QTextLayout>
+#include <QThreadPool>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -95,7 +101,26 @@ bool is_word_cell(const terminal::TerminalCell& cell) {
 
 }  // namespace
 
+void TerminalCanvasItem::prewarmFontFallback() {
+    // The first character missing from the terminal font (typically the first Chinese
+    // character) makes Qt/DirectWrite build its system fallback tables, which blocks for a few
+    // hundred milliseconds. Do that once in the background at startup instead of on the GUI
+    // thread in the middle of rendering output.
+    static std::once_flag once;
+    std::call_once(once, [] {
+        QThreadPool::globalInstance()->start([] {
+            QTextLayout layout(QStringLiteral("中文字体、（┃━▶✓♥"),
+                               build_terminal_font(10));
+            layout.beginLayout();
+            layout.createLine();
+            layout.endLayout();
+            (void)layout.glyphRuns();
+        });
+    });
+}
+
 TerminalCanvasItem::TerminalCanvasItem(QQuickItem* parent) : QQuickPaintedItem(parent) {
+    prewarmFontFallback();
     setFlag(ItemHasContents, true);
     setFlag(ItemAcceptsInputMethod, true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
@@ -106,7 +131,7 @@ TerminalCanvasItem::TerminalCanvasItem(QQuickItem* parent) : QQuickPaintedItem(p
     updateMetrics();
 
     flush_timer_.setSingleShot(true);
-    flush_timer_.setInterval(8);
+    flush_timer_.setTimerType(Qt::PreciseTimer);
     connect(&flush_timer_, &QTimer::timeout, this, &TerminalCanvasItem::flushDirtyRows);
 
     // New output can add or shift matches; refresh lazily instead of on every damaged row.
@@ -135,10 +160,6 @@ void TerminalCanvasItem::setTab(QObject* tabObj) {
     matches_.clear();
     current_match_ = -1;
     preedit_text_.clear();
-    {
-        std::lock_guard lock(pending_dirty_mutex_);
-        pending_dirty_rows_.clear();
-    }
 
     if (tab_ && tab_->screen()) {
         tab_->screen()->add_renderer(this);
@@ -146,7 +167,7 @@ void TerminalCanvasItem::setTab(QObject* tabObj) {
     }
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
     emit tabChanged();
     emit scrollChanged();
     if (!search_query_.isEmpty()) {
@@ -177,9 +198,10 @@ void TerminalCanvasItem::setThemeId(const QString& id) {
         return;
     }
     theme_ = TerminalTheme::byId(id);
+    invalidateTiles();
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
     emit themeChanged();
 }
 
@@ -194,7 +216,7 @@ void TerminalCanvasItem::setFontSize(int size) {
     syncGridSizeToTerminal();
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
     emit fontSizeChanged();
 }
 
@@ -213,6 +235,10 @@ void TerminalCanvasItem::rebuildFonts() {
     font_italic_.setItalic(true);
     font_bold_italic_ = font_bold_;
     font_bold_italic_.setItalic(true);
+    raw_fonts_.clear();
+    primary_raw_font_.fill(-1);
+    glyph_cache_.clear();
+    invalidateTiles();
 }
 
 void TerminalCanvasItem::clearSelection() {
@@ -223,7 +249,7 @@ void TerminalCanvasItem::clearSelection() {
     selecting_ = false;
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
 }
 
 void TerminalCanvasItem::sendInput(std::span<const std::uint8_t> bytes) {
@@ -238,14 +264,88 @@ void TerminalCanvasItem::sendInput(std::span<const std::uint8_t> bytes) {
 }
 
 void TerminalCanvasItem::updateMetrics() {
+    // Row height, padding and baseline are snapped to whole device pixels so rows sit on
+    // pixel boundaries: glyphs stay crisp and a scroll can be a plain pixel move.
     QFontMetricsF fm(font_);
-    cell_w_ = std::max<qreal>(6.0, std::ceil(fm.horizontalAdvance(QLatin1Char('M'))));
-    cell_h_ = std::max<qreal>(12.0, std::ceil(fm.height() + 2.0));
-    baseline_ = std::ceil(fm.ascent() + 1.0);
+    const qreal dpr = dpr_ > 0 ? dpr_ : 1.0;
+    cell_w_dev_ = static_cast<int>(std::max(std::ceil(6.0 * dpr),
+                                            std::ceil(fm.horizontalAdvance(QLatin1Char('M')) * dpr)));
+    cell_h_dev_ = static_cast<int>(std::max(std::ceil(12.0 * dpr), std::ceil((fm.height() + 2.0) * dpr)));
+    pad_x_dev_ = static_cast<int>(std::lround(12.0 * dpr));
+    pad_y_dev_ = static_cast<int>(std::lround(10.0 * dpr));
+    cell_w_ = cell_w_dev_ / dpr;
+    cell_h_ = cell_h_dev_ / dpr;
+    pad_x_ = pad_x_dev_ / dpr;
+    pad_y_ = pad_y_dev_ / dpr;
+    baseline_ = std::ceil((fm.ascent() + 1.0) * dpr) / dpr;
+    invalidateTiles();
+}
+
+
+void TerminalCanvasItem::invalidateTiles() {
+    tiles_.clear();
+}
+
+const QImage& TerminalCanvasItem::tileFor(const GlyphRef& g, int variant, int width, const QColor& fg,
+                                          const QColor& bg) {
+    TileKey key;
+    key.glyph = (static_cast<std::uint64_t>(g.font + 1) << 40) | (static_cast<std::uint64_t>(g.glyph) << 8) |
+                (static_cast<std::uint64_t>(variant) << 2) | static_cast<std::uint64_t>(width);
+    key.colors = (static_cast<std::uint64_t>(fg.rgba()) << 32) | bg.rgba();
+    if (auto it = tiles_.find(key); it != tiles_.end()) {
+        return it->second;
+    }
+    if (tiles_.size() > 6000) {
+        tiles_.clear();  // pathological colour churn (e.g. true-colour gradients): start over
+    }
+    QImage tile(cell_w_dev_ * width, cell_h_dev_, QImage::Format_ARGB32_Premultiplied);
+    tile.setDevicePixelRatio(dpr_);
+    {
+        QPainter p(&tile);
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(QRectF(0.0, 0.0, cell_w_ * width, cell_h_), theme_.background);
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        if (bg.alpha() > 0) {
+            p.fillRect(QRectF(0.0, 0.0, cell_w_ * width, cell_h_), bg);
+        }
+        if (g.font >= 0) {
+            QGlyphRun run;
+            run.setRawFont(raw_fonts_[static_cast<std::size_t>(g.font)]);
+            run.setGlyphIndexes({g.glyph});
+            run.setPositions({QPointF(0.0, 0.0)});
+            p.setPen(fg);
+            p.drawGlyphRun(QPointF(0.0, baseline_), run);
+        }
+    }
+    return tiles_.emplace(key, std::move(tile)).first->second;
+}
+
+void TerminalCanvasItem::blitTile(const QImage& tile, int xDev, int yDev) {
+    const int w = std::min(tile.width(), backbuffer_.width() - xDev);
+    const int h = std::min(tile.height(), backbuffer_.height() - yDev);
+    if (w <= 0 || h <= 0 || xDev < 0 || yDev < 0) {
+        return;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(w) * 4U;
+    const qsizetype dstBpl = backbuffer_.bytesPerLine();
+    uchar* dst = backbuffer_.bits() + static_cast<qsizetype>(yDev) * dstBpl + static_cast<qsizetype>(xDev) * 4;
+    for (int line = 0; line < h; ++line) {
+        std::memcpy(dst, tile.constScanLine(line), bytes);
+        dst += dstBpl;
+    }
 }
 
 void TerminalCanvasItem::ensureBackbuffer() {
+    if (resize_deferred_ && !backbuffer_.isNull()) {
+        return;  // keep drawing into the current frame until the animation settles
+    }
     const qreal dpr = window() ? window()->effectiveDevicePixelRatio() : 1.0;
+    if (!qFuzzyCompare(dpr, dpr_)) {
+        dpr_ = dpr;
+        updateMetrics();
+        syncGridSizeToTerminal();
+        full_repaint_pending_ = true;
+    }
     const int pw = std::max(1, static_cast<int>(std::ceil(width() * dpr)));
     const int ph = std::max(1, static_cast<int>(std::ceil(height() * dpr)));
     if (backbuffer_.width() != pw || backbuffer_.height() != ph ||
@@ -272,68 +372,139 @@ void TerminalCanvasItem::syncGridSizeToTerminal(bool force) {
     }
 }
 
-void TerminalCanvasItem::renderRowsToBackbuffer(const std::vector<int>& rows) {
+const QFont& TerminalCanvasItem::fontForVariant(int variant) const {
+    switch (variant) {
+        case 1: return font_bold_;
+        case 2: return font_italic_;
+        case 3: return font_bold_italic_;
+        default: return font_;
+    }
+}
+
+TerminalCanvasItem::GlyphRef TerminalCanvasItem::glyphFor(int variant, char32_t cp) {
+    const std::uint64_t key = (static_cast<std::uint64_t>(variant) << 32) | cp;
+    if (auto it = glyph_cache_.find(key); it != glyph_cache_.end()) {
+        return it->second;
+    }
+    auto slotFor = [this](const QRawFont& raw) {
+        for (std::size_t i = 0; i < raw_fonts_.size(); ++i) {
+            if (raw_fonts_[i] == raw) return static_cast<int>(i);
+        }
+        raw_fonts_.push_back(raw);
+        return static_cast<int>(raw_fonts_.size()) - 1;
+    };
+    GlyphRef ref;
+    const QString text = QString::fromUcs4(&cp, 1);
+    if (primary_raw_font_[static_cast<std::size_t>(variant)] < 0) {
+        primary_raw_font_[static_cast<std::size_t>(variant)] =
+            slotFor(QRawFont::fromFont(fontForVariant(variant)));
+    }
+    const QRawFont& primary = raw_fonts_[static_cast<std::size_t>(primary_raw_font_[static_cast<std::size_t>(variant)])];
+    const QList<quint32> direct = primary.isValid() ? primary.glyphIndexesForString(text) : QList<quint32>{};
+    if (direct.size() == 1 && direct.front() != 0) {
+        ref = {primary_raw_font_[static_cast<std::size_t>(variant)], direct.front()};
+    } else {
+        // Not in the terminal font (CJK, symbols, emoji): let Qt's font merging pick the
+        // fallback once, then reuse that face directly.
+        QTextLayout layout(text, fontForVariant(variant));
+        layout.beginLayout();
+        layout.createLine();
+        layout.endLayout();
+        const QList<QGlyphRun> runs = layout.glyphRuns();
+        if (runs.size() == 1 && runs.front().glyphIndexes().size() == 1 &&
+            runs.front().glyphIndexes().front() != 0) {
+            ref = {slotFor(runs.front().rawFont()), runs.front().glyphIndexes().front()};
+        }
+    }
+    glyph_cache_.emplace(key, ref);
+    return ref;
+}
+
+QRectF TerminalCanvasItem::rowRect(int row) const {
+    return QRectF(0.0, pad_y_ + static_cast<qreal>(row) * cell_h_, width(), cell_h_);
+}
+
+QRectF TerminalCanvasItem::cursorRect(const terminal::CursorState& cur) const {
+    if (scroll_offset_ != 0 || cur.row < 0 || cur.row >= grid_rows_ || cur.col < 0 ||
+        cur.col >= grid_cols_) {
+        return {};
+    }
+    const QPointF pt = cellToPoint(cur.row, cur.col);
+    // Two cells wide so a wide character under the cursor is covered, plus a pixel of slack.
+    return QRectF(pt.x() - 1.0, pt.y() - 1.0, 2.0 * cell_w_ + 2.0, cell_h_ + 2.0);
+}
+
+void TerminalCanvasItem::requestPaint(const QRectF& r) {
+    if (r.isEmpty()) {
+        return;
+    }
+    paint_dirty_ = paint_dirty_.isNull() ? r : paint_dirty_.united(r);
+    update(r.toAlignedRect());
+}
+
+void TerminalCanvasItem::requestFullPaint() {
+    paint_dirty_ = QRectF(0.0, 0.0, width(), height());
+    update();
+}
+
+bool TerminalCanvasItem::scrollBackbuffer(int lines) {
+    if (backbuffer_.isNull() || lines <= 0 || lines >= grid_rows_) {
+        return false;
+    }
+    const qreal dev_cell_h = cell_h_ * dpr_;
+    const int shift = static_cast<int>(std::lround(lines * dev_cell_h));
+    const int top = static_cast<int>(std::lround(pad_y_ * dpr_));
+    const int bottom = std::min(backbuffer_.height(),
+                                static_cast<int>(std::lround(pad_y_ * dpr_ + grid_rows_ * dev_cell_h)));
+    if (std::abs(lines * dev_cell_h - shift) > 0.01 || bottom - top <= shift) {
+        return false;  // rows are not pixel aligned: caller repaints instead
+    }
+    const qsizetype bpl = backbuffer_.bytesPerLine();
+    uchar* bits = backbuffer_.bits();
+    std::memmove(bits + top * bpl, bits + (top + shift) * bpl,
+                 static_cast<std::size_t>(bottom - top - shift) * static_cast<std::size_t>(bpl));
+    return true;
+}
+
+void TerminalCanvasItem::renderRows(const std::vector<terminal::RenderRow>& rows, int scrollback) {
     ensureBackbuffer();
     if (backbuffer_.isNull()) {
         return;
     }
+    QPainter p(&backbuffer_);
     if (!tab_ || !tab_->screen()) {
-        backbuffer_.fill(theme_.background);
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(QRectF(0.0, 0.0, width(), height()), theme_.background);
         return;
     }
 
-    QPainter p(&backbuffer_);
-    p.setCompositionMode(QPainter::CompositionMode_Source);
-    p.setFont(font_);
-
-    auto* screen = tab_->screen();
-    const auto snap = screen->snapshot(scroll_offset_);
-    std::vector<std::uint8_t> match_state;
     const QColor hitColor = theme_.isLight ? QColor(245, 190, 40, 120) : QColor(230, 180, 60, 110);
     const QColor currentHitColor = theme_.isLight ? QColor(240, 128, 30, 190) : QColor(255, 150, 50, 190);
-    const int sb_count = snap.scrollback;
-    const int clamped_offset = std::clamp(scroll_offset_, 0, sb_count);
+    const int clamped_offset = std::clamp(scroll_offset_, 0, scrollback);
+    QGlyphRun glyphRun;
 
-    for (int r : rows) {
-        if (r < 0 || r >= grid_rows_ || r >= static_cast<int>(snap.lines.size())) {
+    for (const terminal::RenderRow& row : rows) {
+        const int r = row.row;
+        if (r < 0 || r >= grid_rows_) {
             continue;
         }
         const qreal y = pad_y_ + static_cast<qreal>(r) * cell_h_;
-        const QRectF rowRect(0.0, y, width(), cell_h_);
-        p.fillRect(rowRect, theme_.background);
-
-        const terminal::TerminalLine& line = snap.lines[static_cast<std::size_t>(r)];
-        const int logicalLine = sb_count - clamped_offset + r;
-        const int maxCols = std::min<int>(grid_cols_, static_cast<int>(line.cells.size()));
-
-        // 0 = none, 1 = search hit, 2 = current search hit
-        match_state.assign(static_cast<std::size_t>(std::max(0, maxCols)), 0);
-        if (!matches_.empty()) {
-            auto it = std::lower_bound(
-                matches_.begin(), matches_.end(), logicalLine,
-                [](const terminal::TerminalScreen::SearchMatch& m, int ln) { return m.line < ln; });
-            for (; it != matches_.end() && it->line == logicalLine; ++it) {
-                const bool isCurrent =
-                    current_match_ >= 0 && (it - matches_.begin()) == current_match_;
-                for (int c = std::max(0, it->start_col); c < std::min(maxCols, it->end_col); ++c) {
-                    auto& st = match_state[static_cast<std::size_t>(c)];
-                    st = std::max<std::uint8_t>(st, isCurrent ? 2 : 1);
-                }
-            }
-        }
-
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(QRectF(0.0, y, width(), cell_h_), theme_.background);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        const QFont* activeFont = nullptr;
-        QColor activePen;
 
+        const int logicalLine = scrollback - clamped_offset + r;
+        const int maxCols = std::min<int>(grid_cols_, static_cast<int>(row.cells.size()));
+        if (maxCols <= 0) {
+            continue;
+        }
+        const auto cellX = [this](int c) { return pad_x_ + static_cast<qreal>(c) * cell_w_; };
+
+        // Resolve colours once per cell.
+        row_bg_.resize(static_cast<std::size_t>(maxCols));
+        row_fg_.resize(static_cast<std::size_t>(maxCols));
         for (int c = 0; c < maxCols; ++c) {
-            const auto& cell = line.cells[static_cast<std::size_t>(c)];
-            if (cell.width == 0) {
-                continue;
-            }
-            const qreal x = pad_x_ + static_cast<qreal>(c) * cell_w_;
-            const qreal spanW = static_cast<qreal>(std::max<int>(1, cell.width)) * cell_w_;
-
+            const terminal::RenderCell& cell = row.cells[static_cast<std::size_t>(c)];
             QColor fg = theme_.resolveColor(cell.fg, true);
             QColor bg = theme_.resolveColor(cell.bg, false);
             if (cell.attrs.reverse) {
@@ -346,34 +517,135 @@ void TerminalCanvasItem::renderRowsToBackbuffer(const std::vector<int>& rows) {
                     bg = theme_.foreground;
                 }
             }
+            row_fg_[static_cast<std::size_t>(c)] = fg;
+            row_bg_[static_cast<std::size_t>(c)] = bg;
+        }
 
-            if (bg.alpha() > 0) {
-                p.fillRect(QRectF(x, y, spanW, cell_h_), bg);
+        // 0 = none, 1 = search hit, 2 = current search hit
+        match_state_.assign(static_cast<std::size_t>(maxCols), 0);
+        if (!matches_.empty()) {
+            auto it = std::lower_bound(
+                matches_.begin(), matches_.end(), logicalLine,
+                [](const terminal::TerminalScreen::SearchMatch& m, int ln) { return m.line < ln; });
+            for (; it != matches_.end() && it->line == logicalLine; ++it) {
+                const bool isCurrent = current_match_ >= 0 && (it - matches_.begin()) == current_match_;
+                for (int c = std::max(0, it->start_col); c < std::min(maxCols, it->end_col); ++c) {
+                    auto& st = match_state_[static_cast<std::size_t>(c)];
+                    st = std::max<std::uint8_t>(st, isCurrent ? 2 : 1);
+                }
             }
-            if (const auto st = match_state[static_cast<std::size_t>(c)]; st != 0) {
-                p.fillRect(QRectF(x, y, spanW, cell_h_), st == 2 ? currentHitColor : hitColor);
-            }
-            if (isCellSelected(logicalLine, c)) {
-                p.fillRect(QRectF(x, y, spanW, cell_h_), theme_.selection);
-            }
+        }
 
-            // Blank cells only need their background: skipping glyph shaping for them is the
-            // single largest win for full-screen repaints (most of a terminal is whitespace).
-            if (!is_blank_cell(cell)) {
-                const QFont* wanted = cell.attrs.bold
-                                          ? (cell.attrs.italic ? &font_bold_italic_ : &font_bold_)
-                                          : (cell.attrs.italic ? &font_italic_ : &font_);
-                if (wanted != activeFont) {
-                    p.setFont(*wanted);
-                    activeFont = wanted;
+        // Fast path: cells that look exactly like a cached tile are copied, not drawn.
+        tiled_.assign(static_cast<std::size_t>(maxCols), 0);
+        const int yDev = pad_y_dev_ + r * cell_h_dev_;
+        for (int c = 0; c < maxCols; ++c) {
+            const terminal::RenderCell& cell = row.cells[static_cast<std::size_t>(c)];
+            if (cell.width == 0 || cell.attrs.italic || match_state_[static_cast<std::size_t>(c)] != 0 ||
+                (has_selection_ && isCellSelected(logicalLine, c))) {
+                continue;
+            }
+            const QColor& bg = row_bg_[static_cast<std::size_t>(c)];
+            const int variant = cell.attrs.bold ? 1 : 0;
+            GlyphRef g;
+            if (!cell.blank()) {
+                if (cell.chars[1] != 0) continue;  // combining sequence: shape it properly
+                g = glyphFor(variant, cell.chars[0]);
+                if (g.font < 0) continue;
+            } else if (bg.alpha() == 0) {
+                tiled_[static_cast<std::size_t>(c)] = 1;  // the row fill already drew it
+                continue;
+            }
+            const int w = std::clamp<int>(cell.width, 1, 2);
+            blitTile(tileFor(g, variant, w, row_fg_[static_cast<std::size_t>(c)], bg),
+                     pad_x_dev_ + c * cell_w_dev_, yDev);
+            tiled_[static_cast<std::size_t>(c)] = 1;
+            if (w == 2 && c + 1 < maxCols) {
+                tiled_[static_cast<std::size_t>(c + 1)] = 1;
+            }
+        }
+
+        // Backgrounds, search hits and selection: one fillRect per run of equal colour.
+        auto fillRuns = [&](auto colorAt) {
+            int c = 0;
+            while (c < maxCols) {
+                const QColor col = colorAt(c);
+                int e = c + 1;
+                while (e < maxCols && colorAt(e) == col) ++e;
+                if (col.alpha() > 0) {
+                    p.fillRect(QRectF(cellX(c), y, static_cast<qreal>(e - c) * cell_w_, cell_h_), col);
                 }
-                if (fg != activePen) {
-                    p.setPen(fg);
-                    activePen = fg;
+                c = e;
+            }
+        };
+        const QColor none(0, 0, 0, 0);
+        fillRuns([&](int c) {
+            // Tiled cells already contain their background. A wide character's trailing cell
+            // carries the lead cell's colours.
+            return tiled_[static_cast<std::size_t>(c)] ? none : row_bg_[static_cast<std::size_t>(c)];
+        });
+        if (!matches_.empty()) {
+            fillRuns([&](int c) {
+                const auto st = match_state_[static_cast<std::size_t>(c)];
+                return st == 0 ? none : (st == 2 ? currentHitColor : hitColor);
+            });
+        }
+        if (has_selection_) {
+            fillRuns([&](int c) { return isCellSelected(logicalLine, c) ? theme_.selection : none; });
+        }
+
+        // Glyphs: batch consecutive cells sharing font face and colour into one glyph run.
+        int runFont = -1;
+        QColor runColor;
+        const auto flushRun = [&]() {
+            if (runFont >= 0 && !run_glyphs_.isEmpty()) {
+                glyphRun.setRawFont(raw_fonts_[static_cast<std::size_t>(runFont)]);
+                glyphRun.setGlyphIndexes(run_glyphs_);
+                glyphRun.setPositions(run_positions_);
+                p.setPen(runColor);
+                p.drawGlyphRun(QPointF(0.0, y + baseline_), glyphRun);
+            }
+            run_glyphs_.clear();
+            run_positions_.clear();
+            runFont = -1;
+        };
+        for (int c = 0; c < maxCols; ++c) {
+            const terminal::RenderCell& cell = row.cells[static_cast<std::size_t>(c)];
+            if (cell.width == 0 || cell.blank() || tiled_[static_cast<std::size_t>(c)]) {
+                continue;
+            }
+            const int variant = (cell.attrs.bold ? 1 : 0) | (cell.attrs.italic ? 2 : 0);
+            const QColor& fg = row_fg_[static_cast<std::size_t>(c)];
+            const GlyphRef g = cell.chars[1] == 0 ? glyphFor(variant, cell.chars[0]) : GlyphRef{};
+            if (g.font < 0) {
+                // Combining sequences and anything without a single glyph: shape with drawText.
+                flushRun();
+                std::array<char32_t, terminal::RenderCell::kMaxChars> cps{};
+                qsizetype n = 0;
+                while (n < static_cast<qsizetype>(cps.size()) && cell.chars[static_cast<std::size_t>(n)] != 0) {
+                    cps[static_cast<std::size_t>(n)] = cell.chars[static_cast<std::size_t>(n)];
+                    ++n;
                 }
-                p.drawText(QPointF(x, y + baseline_),
-                           QString::fromUtf8(cell.utf8.data(),
-                                             static_cast<qsizetype>(cell.utf8.size())));
+                p.setFont(fontForVariant(variant));
+                p.setPen(fg);
+                p.drawText(QPointF(cellX(c), y + baseline_), QString::fromUcs4(cps.data(), n));
+                continue;
+            }
+            if (g.font != runFont || fg != runColor) {
+                flushRun();
+                runFont = g.font;
+                runColor = fg;
+            }
+            run_glyphs_.append(g.glyph);
+            run_positions_.append(QPointF(cellX(c), 0.0));
+        }
+        flushRun();
+
+        // Decorations.
+        for (int c = 0; c < maxCols; ++c) {
+            const terminal::RenderCell& cell = row.cells[static_cast<std::size_t>(c)];
+            if (cell.width == 0) {
+                continue;
             }
             bool inLink = false;
             for (const auto& seg : hover_link_segs_) {
@@ -382,36 +654,35 @@ void TerminalCanvasItem::renderRowsToBackbuffer(const std::vector<int>& rows) {
                     break;
                 }
             }
+            if (!cell.attrs.underline && !cell.attrs.strike && !inLink) {
+                continue;
+            }
+            const qreal spanW = static_cast<qreal>(std::max<int>(1, cell.width)) * cell_w_;
+            const QColor& fg = row_fg_[static_cast<std::size_t>(c)];
             if (cell.attrs.underline || inLink) {
-                p.fillRect(QRectF(x, y + baseline_ + 1.0, spanW, 1.0), fg);
+                p.fillRect(QRectF(cellX(c), y + baseline_ + 1.0, spanW, 1.0), fg);
             }
             if (cell.attrs.strike) {
-                p.fillRect(QRectF(x, y + std::floor(cell_h_ / 2.0), spanW, 1.0), fg);
+                p.fillRect(QRectF(cellX(c), y + std::floor(cell_h_ / 2.0), spanW, 1.0), fg);
             }
-        }
-        p.setCompositionMode(QPainter::CompositionMode_Source);
-    }
-
-    // Clear top/bottom padding strips on full repaint
-    if (static_cast<int>(rows.size()) == grid_rows_) {
-        p.fillRect(QRectF(0.0, 0.0, width(), pad_y_), theme_.background);
-        const qreal bottomY = pad_y_ + static_cast<qreal>(grid_rows_) * cell_h_;
-        if (bottomY < height()) {
-            p.fillRect(QRectF(0.0, bottomY, width(), height() - bottomY), theme_.background);
         }
     }
 }
 
 void TerminalCanvasItem::repaintAllBackbuffer() {
-    std::vector<int> allRows;
-    allRows.reserve(static_cast<std::size_t>(grid_rows_));
-    for (int r = 0; r < grid_rows_; ++r) {
-        allRows.push_back(r);
+    ensureBackbuffer();
+    if (backbuffer_.isNull()) {
+        return;
+    }
+    {
+        QPainter p(&backbuffer_);
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(QRectF(0.0, 0.0, width(), height()), theme_.background);
     }
     if (tab_ && tab_->screen()) {
-        (void)tab_->screen()->take_dirty_rows();
+        const auto up = tab_->screen()->take_render_update(this, scroll_offset_, true);
+        renderRows(up.lines, up.scrollback);
     }
-    renderRowsToBackbuffer(allRows);
     full_repaint_pending_ = false;
 }
 
@@ -423,7 +694,24 @@ void TerminalCanvasItem::paint(QPainter* painter) {
     if (backbuffer_.isNull() || full_repaint_pending_) {
         repaintAllBackbuffer();
     }
-    painter->drawImage(QPointF(0.0, 0.0), backbuffer_);
+    // Copy only what QQuickPaintedItem asked for (it clips to the requested update region).
+    const QRectF target = painter->hasClipping()
+                              ? painter->clipBoundingRect().intersected(boundingRect())
+                              : boundingRect();
+    paint_dirty_ = QRectF();
+    if (target.isEmpty()) {
+        return;
+    }
+    const QRectF source(target.x() * dpr_, target.y() * dpr_, target.width() * dpr_,
+                        target.height() * dpr_);
+    const auto oldMode = painter->compositionMode();
+    painter->setCompositionMode(QPainter::CompositionMode_Source);
+    if (resize_deferred_) {
+        // The item may be larger than the frozen frame: give the uncovered strip the theme color.
+        painter->fillRect(target, theme_.background);
+    }
+    painter->drawImage(target, backbuffer_, source);
+    painter->setCompositionMode(oldMode);
 
     if (!tab_ || !tab_->screen()) {
         return;
@@ -432,6 +720,7 @@ void TerminalCanvasItem::paint(QPainter* painter) {
     // Draw cursor and Windows Chinese IME inline preedit string when viewing live bottom
     if (scroll_offset_ == 0) {
         const auto cur = tab_->screen()->cursor();
+        last_cursor_rect_ = cur.visible ? cursorRect(cur) : QRectF();
         if (cur.visible && cur.row >= 0 && cur.row < grid_rows_ && cur.col >= 0 &&
             cur.col < grid_cols_) {
             const QPointF pt = cellToPoint(cur.row, cur.col);
@@ -468,6 +757,8 @@ void TerminalCanvasItem::paint(QPainter* painter) {
             painter->setPen(theme_.foreground);
             painter->drawText(QPointF(preX + 2.0, pt.y() + baseline_), preedit_text_);
         }
+    } else {
+        last_cursor_rect_ = QRectF();
     }
 }
 
@@ -478,45 +769,85 @@ void TerminalCanvasItem::scheduleFlush() {
     QMetaObject::invokeMethod(
         this,
         [this]() {
-            if (!flush_timer_.isActive()) {
-                flush_timer_.start();
+            if (flush_timer_.isActive()) {
+                return;
             }
+            // Interactive output (an echoed keystroke) renders on the very next event-loop pass;
+            // a flood of output is coalesced to at most one render per display refresh.
+            qreal hz = 60.0;
+            if (window() && window()->screen()) {
+                hz = std::max<qreal>(30.0, window()->screen()->refreshRate());
+            }
+            const qint64 frameMs = std::clamp<qint64>(static_cast<qint64>(1000.0 / hz), 4, 33);
+            const qint64 since = last_flush_.isValid() ? last_flush_.elapsed() : frameMs;
+            flush_timer_.start(static_cast<int>(std::max<qint64>(0, frameMs - since)));
         },
         Qt::QueuedConnection);
 }
 
 void TerminalCanvasItem::flushDirtyRows() {
     flush_scheduled_.store(false, std::memory_order_release);
+    last_flush_.restart();
     if (!tab_ || !tab_->screen()) {
         return;
     }
     if (!search_query_.isEmpty() && !search_refresh_timer_.isActive()) {
         search_refresh_timer_.start();
     }
-    std::vector<int> dirty;
-    {
-        std::lock_guard lock(pending_dirty_mutex_);
-        dirty.swap(pending_dirty_rows_);
-    }
-    if (full_repaint_pending_ || (scroll_offset_ > 0 && !dirty.empty())) {
+    ensureBackbuffer();
+    auto up = tab_->screen()->take_render_update(this, scroll_offset_, full_repaint_pending_);
+    if (!up.full && up.rows != grid_rows_) {
+        // Screen and grid disagree (resize in flight): partial damage cannot be trusted.
+        full_repaint_pending_ = true;
         repaintAllBackbuffer();
-        update();
+        requestFullPaint();
         return;
     }
-    if (!dirty.empty()) {
-        (void)tab_->screen()->take_dirty_rows();
-        std::sort(dirty.begin(), dirty.end());
-        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
-        renderRowsToBackbuffer(dirty);
-        update();
+    if (up.full) {
+        {
+            // Rows repaint themselves edge to edge; only the strips around them need clearing
+            // (everything, while the screen and the grid disagree during a resize).
+            QPainter p(&backbuffer_);
+            p.setCompositionMode(QPainter::CompositionMode_Source);
+            if (up.rows != grid_rows_ || static_cast<int>(up.lines.size()) != up.rows) {
+                p.fillRect(QRectF(0.0, 0.0, width(), height()), theme_.background);
+            } else {
+                p.fillRect(QRectF(0.0, 0.0, width(), pad_y_), theme_.background);
+                const qreal bottom = pad_y_ + static_cast<qreal>(grid_rows_) * cell_h_;
+                p.fillRect(QRectF(0.0, bottom, width(), std::max(0.0, height() - bottom)), theme_.background);
+            }
+        }
+        renderRows(up.lines, up.scrollback);
+        full_repaint_pending_ = false;
+        requestFullPaint();
+    } else {
+        if (up.scroll_up > 0) {
+            if (scrollBackbuffer(up.scroll_up)) {
+                requestPaint(QRectF(0.0, pad_y_, width(), static_cast<qreal>(grid_rows_) * cell_h_));
+            } else {
+                full_repaint_pending_ = true;
+                repaintAllBackbuffer();
+                requestFullPaint();
+                return;
+            }
+        }
+        if (!up.lines.empty()) {
+            renderRows(up.lines, up.scrollback);
+            for (const auto& row : up.lines) {
+                requestPaint(rowRect(row.row));
+            }
+        }
+    }
+    // The cursor is drawn in paint(): repaint where it was and where it is now.
+    const QRectF cur = up.cursor.visible ? cursorRect(up.cursor) : QRectF();
+    if (cur != last_cursor_rect_) {
+        requestPaint(last_cursor_rect_);
+        requestPaint(cur);
     }
 }
 
-void TerminalCanvasItem::on_screen_damaged(std::span<const int> dirty_rows) {
-    {
-        std::lock_guard lock(pending_dirty_mutex_);
-        pending_dirty_rows_.insert(pending_dirty_rows_.end(), dirty_rows.begin(), dirty_rows.end());
-    }
+void TerminalCanvasItem::on_screen_damaged(std::span<const int> /*dirty_rows*/) {
+    // Damage itself is tracked per renderer inside TerminalScreen; just schedule a frame.
     scheduleFlush();
 }
 
@@ -538,7 +869,7 @@ void TerminalCanvasItem::clearSearch() {
     if (had) {
         full_repaint_pending_ = true;
         repaintAllBackbuffer();
-        update();
+        requestFullPaint();
         emit searchChanged();
     }
 }
@@ -572,7 +903,7 @@ void TerminalCanvasItem::recomputeSearch(bool keepPosition) {
     }
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
     emit searchChanged();
 }
 
@@ -604,7 +935,7 @@ void TerminalCanvasItem::searchStep(int delta) {
     revealCurrentMatch();
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
     emit searchChanged();
 }
 
@@ -643,7 +974,7 @@ void TerminalCanvasItem::on_cursor_changed(const terminal::CursorState& /*cursor
             if (QGuiApplication::inputMethod()) {
                 QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
             }
-            update();
+            scheduleFlush();
         },
         Qt::QueuedConnection);
 }
@@ -670,18 +1001,36 @@ void TerminalCanvasItem::request_full_repaint() {
         [this]() {
             full_repaint_pending_ = true;
             repaintAllBackbuffer();
-            update();
+            requestFullPaint();
         },
         Qt::QueuedConnection);
 }
 
+void TerminalCanvasItem::setResizeDeferred(bool deferred) {
+    if (resize_deferred_ == deferred) {
+        return;
+    }
+    resize_deferred_ = deferred;
+    if (!deferred) {
+        syncGridSizeToTerminal();
+        full_repaint_pending_ = true;
+        repaintAllBackbuffer();
+        requestFullPaint();
+    }
+    emit resizeDeferredChanged();
+}
+
 void TerminalCanvasItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {
     QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
+    if (resize_deferred_) {
+        update();
+        return;
+    }
     if (newGeometry.size() != oldGeometry.size()) {
         syncGridSizeToTerminal();
         full_repaint_pending_ = true;
         repaintAllBackbuffer();
-        update();
+        requestFullPaint();
     }
 }
 
@@ -810,12 +1159,12 @@ void TerminalCanvasItem::focusInEvent(QFocusEvent* event) {
     if (auto* mgr = qobject_cast<SessionManager*>(session_mgr_)) {
         mgr->setFocusedPane(pane_index_);
     }
-    update();
+    requestFullPaint();
 }
 
 void TerminalCanvasItem::focusOutEvent(QFocusEvent* event) {
     preedit_text_.clear();
-    update();
+    requestFullPaint();
     QQuickPaintedItem::focusOutEvent(event);
 }
 
@@ -835,7 +1184,7 @@ void TerminalCanvasItem::inputMethodEvent(QInputMethodEvent* event) {
     if (QGuiApplication::inputMethod()) {
         QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
     }
-    update();
+    requestFullPaint();
     event->accept();
 }
 
@@ -919,7 +1268,7 @@ void TerminalCanvasItem::mousePressEvent(QMouseEvent* event) {
             has_selection_ = false;
             full_repaint_pending_ = true;
             repaintAllBackbuffer();
-            update();
+            requestFullPaint();
         } else {
             pasteClipboard();
         }
@@ -956,7 +1305,7 @@ void TerminalCanvasItem::mousePressEvent(QMouseEvent* event) {
         if (hadSelection) {
             full_repaint_pending_ = true;
             repaintAllBackbuffer();
-            update();
+            requestFullPaint();
         }
         event->accept();
     }
@@ -975,7 +1324,7 @@ void TerminalCanvasItem::mouseMoveEvent(QMouseEvent* event) {
         has_selection_ = (sel_start_line_ != sel_end_line_ || sel_start_col_ != sel_end_col_);
         full_repaint_pending_ = true;
         repaintAllBackbuffer();
-        update();
+        requestFullPaint();
     }
     event->accept();
 }
@@ -1024,7 +1373,7 @@ void TerminalCanvasItem::clearHoverLink() {
     emit hoveredLinkChanged();
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
 }
 
 void TerminalCanvasItem::updateHoverLink(const QPointF& pos, bool ctrlDown) {
@@ -1129,7 +1478,7 @@ void TerminalCanvasItem::updateHoverLink(const QPointF& pos, bool ctrlDown) {
         emit hoveredLinkChanged();
         full_repaint_pending_ = true;
         repaintAllBackbuffer();
-        update();
+        requestFullPaint();
     }
 }
 
@@ -1167,7 +1516,7 @@ void TerminalCanvasItem::mouseDoubleClickEvent(QMouseEvent* event) {
     sel_end_col_ = end;
     full_repaint_pending_ = true;
     repaintAllBackbuffer();
-    update();
+    requestFullPaint();
     event->accept();
 }
 
@@ -1208,7 +1557,7 @@ void TerminalCanvasItem::wheelEvent(QWheelEvent* event) {
         scroll_offset_ = next;
         full_repaint_pending_ = true;
         repaintAllBackbuffer();
-        update();
+        requestFullPaint();
         emit scrollChanged();
     }
     event->accept();
@@ -1254,7 +1603,7 @@ void TerminalCanvasItem::scrollToBottom() {
         scroll_offset_ = 0;
         full_repaint_pending_ = true;
         repaintAllBackbuffer();
-        update();
+        requestFullPaint();
         emit scrollChanged();
     }
 }

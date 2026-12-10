@@ -78,12 +78,30 @@ Item {
         opacity: 0.16
     }
 
+    // Horizontal shake of the card for a rejected password / key.
+    function shake() {
+        if (Theme.motionEnabled) cardShake.restart()
+    }
+
     GlassCard {
+        id: unlockCard
         anchors.centerIn: parent
         width: 420
         height: cardContent.implicitHeight + 64
         fillColor: Theme.surfaceGlassStrong
         showShadow: true
+        // Grow / shrink smoothly when an error line or the confirm field appears.
+        Behavior on height { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeMove } }
+
+        transform: Translate { id: cardShakeOffset }
+        SequentialAnimation {
+            id: cardShake
+            NumberAnimation { target: cardShakeOffset; property: "x"; to: -8; duration: 45; easing.type: Easing.OutQuad }
+            NumberAnimation { target: cardShakeOffset; property: "x"; to: 7; duration: 70; easing.type: Easing.InOutQuad }
+            NumberAnimation { target: cardShakeOffset; property: "x"; to: -4; duration: 60; easing.type: Easing.InOutQuad }
+            NumberAnimation { target: cardShakeOffset; property: "x"; to: 2; duration: 50; easing.type: Easing.InOutQuad }
+            NumberAnimation { target: cardShakeOffset; property: "x"; to: 0; duration: 45; easing.type: Easing.OutQuad }
+        }
 
         ColumnLayout {
             id: cardContent
@@ -331,6 +349,7 @@ Item {
                         if (vaultController.vaultExists && passwordField.text === "") {
                             root.localError = root.recoveryMode ? "请输入恢复密钥" : "请输入主密码"
                             passwordField.forceActiveFocus()
+                            root.shake()
                             return
                         }
                         root.runBusy(function() { submitBtn.submitWork() })
@@ -348,6 +367,7 @@ Item {
                             }
                             if (passwordField.text !== confirmField.text) {
                                 root.localError = "两次输入的主密码不一致"
+                                root.shake()
                                 return
                             }
                             const rk = vaultController.createVault(passwordField.text, dpapiCheck.checked)
@@ -358,10 +378,14 @@ Item {
                         } else if (root.recoveryMode) {
                             if (vaultController.unlockWithRecoveryKey(passwordField.text)) {
                                 passwordField.text = ""
+                            } else {
+                                root.shake()
                             }
                         } else {
                             if (vaultController.unlockWithPassword(passwordField.text, dpapiCheck.checked)) {
                                 passwordField.text = ""
+                            } else {
+                                root.shake()
                             }
                         }
                     }

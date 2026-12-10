@@ -30,7 +30,7 @@ func TestHashAndVerifyAuthKey(t *testing.T) {
 
 func TestTokenManagerIssueVerifyAndSubkey(t *testing.T) {
 	tm := NewTokenManager("unit-test-secret-32-bytes-minimum", time.Minute)
-	tok, err := tm.Issue("alice", "win-1")
+	tok, err := tm.Issue("alice", "win-1", 0)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestTokenManagerIssueVerifyAndSubkey(t *testing.T) {
 	}
 
 	expiredTM := NewTokenManager("unit-test-secret-32-bytes-minimum", -time.Second)
-	expTok, _ := expiredTM.Issue("alice", "win-1")
+	expTok, _ := expiredTM.Issue("alice", "win-1", 0)
 	if _, err := expiredTM.Verify(expTok); err == nil {
 		t.Fatal("expired token must fail")
 	}

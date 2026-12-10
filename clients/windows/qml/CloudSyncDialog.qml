@@ -2,20 +2,14 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Dialog {
+GlassDialog {
     id: root
     required property var cloudSyncController
-    modal: true
     // Forms must not vanish (with their input) on a stray click outside the card.
     closePolicy: Popup.CloseOnEscape
-    onOpened: if (urlField.visible && urlField.text === "") urlField.forceActiveFocus()
-    anchors.centerIn: Overlay.overlay
+    onEntering: if (urlField.visible && urlField.text === "") urlField.forceActiveFocus()
     width: 440
     padding: 24
-
-    Overlay.modal: Rectangle {
-        color: Qt.rgba(0.06, 0.09, 0.14, 0.24)
-    }
 
     background: GlassCard {
         fillColor: Theme.surfaceGlassStrong
@@ -85,10 +79,37 @@ Dialog {
             color: Theme.danger
         }
 
+        // The cloud header was re-keyed with a new master password on another device.
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            visible: cloudSyncController.remotePasswordChanged && !cloudSyncController.loggedIn
+
+            GlassTextField {
+                id: adoptField
+                Layout.fillWidth: true
+                placeholderText: "在其他设备上设置的新主密码"
+                echoMode: TextInput.Password
+                enabled: !cloudSyncController.syncing
+                onAccepted: adoptButton.clicked()
+            }
+            GlassButton {
+                id: adoptButton
+                Layout.fillWidth: true
+                text: "使用新主密码更新本机"
+                variant: "primary"
+                enabled: !cloudSyncController.syncing && adoptField.text !== ""
+                onClicked: {
+                    cloudSyncController.adoptRemotePassword(urlField.text, userField.text, adoptField.text)
+                    adoptField.text = ""
+                }
+            }
+        }
+
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            visible: !cloudSyncController.loggedIn
+            visible: !cloudSyncController.loggedIn && !cloudSyncController.remotePasswordChanged
 
             GlassButton {
                 text: "注册并同步"

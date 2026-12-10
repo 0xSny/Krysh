@@ -2,21 +2,15 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Dialog {
+GlassDialog {
     id: root
     required property var vaultController
     required property var sessionManager
     required property var remoteOpsController
-    modal: true
     closePolicy: remoteOpsController.scriptRunning ? Popup.NoAutoClose : (Popup.CloseOnEscape | Popup.CloseOnPressOutside)
-    anchors.centerIn: Overlay.overlay
     width: 780
     height: 560
     padding: 22
-
-    Overlay.modal: Rectangle {
-        color: Qt.rgba(0.06, 0.09, 0.14, 0.24)
-    }
 
     property string scriptId: ""
     property string scriptLabel: ""

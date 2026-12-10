@@ -4,13 +4,11 @@ import QtQuick.Layouts
 
 // Settings: category rail on the left (same language as the main window's vertical nav), one
 // scrollable page on the right.
-Dialog {
+GlassDialog {
     id: root
     required property var vaultController
     required property var sessionManager
     required property var cloudSyncController
-    modal: true
-    anchors.centerIn: Overlay.overlay
     width: Math.min(820, (parent ? parent.width : 900) - 64)
     height: Math.min(620, (parent ? parent.height : 700) - 64)
     padding: 0
@@ -20,13 +18,14 @@ Dialog {
     signal requestImportBundle()
     signal requestImportSsh()
     signal requestImportSshFrom()
+    signal requestChangePassword()
 
     property int currentPage: 0
     readonly property var pages: [
         { title: "通用", subtitle: "终端外观与连接行为", glyph: "" },
         { title: "快捷键", subtitle: "点击右侧按键即可录制新的组合键，Esc 取消，Backspace 清除", glyph: "" },
         { title: "数据与同步", subtitle: "云同步、离线备份与导入现有 SSH 配置", glyph: "" },
-        { title: "安全", subtitle: "加密库锁定与本机免密凭据", glyph: "" }
+        { title: "安全", subtitle: "主密码、加密库锁定与本机免密凭据", glyph: "" }
     ]
 
     function openPage(index) {
@@ -34,11 +33,7 @@ Dialog {
         open()
     }
 
-    Overlay.modal: Rectangle {
-        color: Qt.rgba(0.06, 0.09, 0.14, 0.24)
-    }
-
-    onOpened: {
+    onEntering: {
         const idx = themeCombo.indexOfValue(sessionManager.themeId)
         if (idx >= 0) themeCombo.currentIndex = idx
         shortcutsPage.pendingConflict = null
@@ -192,7 +187,45 @@ Dialog {
                 color: Theme.borderSubtle
             }
 
+            // Shared highlight that glides to the selected category (same idea as the main rail).
+            Rectangle {
+                id: pageIndicator
+                property Item target: null
+                property bool gliding: false
+                visible: target !== null
+                x: target ? pageNavColumn.x + target.x : 0
+                y: target ? pageNavColumn.y + target.y : 0
+                width: target ? target.width : 0
+                height: target ? target.height : 0
+                radius: Theme.radiusMd
+                color: Theme.surfaceGlassStrong
+                border.width: 1
+                border.color: Theme.borderGlass
+
+                function select(item) {
+                    if (target === item) return
+                    if (target !== null) { gliding = true; pageGlideEnd.restart() }
+                    target = item
+                }
+                Timer { id: pageGlideEnd; interval: Theme.motionNormal + 60; onTriggered: pageIndicator.gliding = false }
+                Behavior on y {
+                    enabled: pageIndicator.gliding
+                    NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeMove }
+                }
+
+                Rectangle {
+                    width: 3
+                    height: 16
+                    radius: 2
+                    anchors.left: parent.left
+                    anchors.leftMargin: 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Theme.accent
+                }
+            }
+
             ColumnLayout {
+                id: pageNavColumn
                 anchors.fill: parent
                 anchors.margins: 12
                 anchors.topMargin: 18
@@ -211,27 +244,17 @@ Dialog {
                 Repeater {
                     model: root.pages
                     delegate: Rectangle {
+                        id: pageButton
                         required property var modelData
                         required property int index
                         readonly property bool isActive: root.currentPage === index
                         Layout.fillWidth: true
                         implicitHeight: 38
                         radius: Theme.radiusMd
-                        color: isActive ? Theme.surfaceGlassStrong
-                                        : (railHover.containsMouse ? Theme.surfaceHover : "transparent")
-                        border.width: isActive ? 1 : 0
-                        border.color: Theme.borderGlass
-
-                        Rectangle {
-                            visible: isActive
-                            width: 3
-                            height: 16
-                            radius: 2
-                            anchors.left: parent.left
-                            anchors.leftMargin: 2
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: Theme.accent
-                        }
+                        color: (!isActive && railHover.containsMouse) ? Theme.surfaceHover : "transparent"
+                        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+                        onIsActiveChanged: if (isActive) pageIndicator.select(pageButton)
+                        Component.onCompleted: if (isActive) pageIndicator.select(pageButton)
 
                         RowLayout {
                             anchors.fill: parent
@@ -316,12 +339,22 @@ Dialog {
             }
 
             StackLayout {
+                id: pageStack
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.leftMargin: 24
                 Layout.rightMargin: 8
                 Layout.bottomMargin: 18
                 currentIndex: root.currentPage
+
+                // The new category fades in and settles up a few pixels.
+                transform: Translate { id: pageShift }
+                onCurrentIndexChanged: pageEnter.restart()
+                ParallelAnimation {
+                    id: pageEnter
+                    NumberAnimation { target: pageStack; property: "opacity"; from: 0.0; to: 1.0; duration: Theme.motionNormal; easing.type: Theme.easeEnter }
+                    NumberAnimation { target: pageShift; property: "y"; from: 6; to: 0; duration: Theme.motionNormal; easing.type: Theme.easeEnter }
+                }
 
                 // ============================================================ 通用
                 SettingsPage {
@@ -685,6 +718,22 @@ Dialog {
                 SettingsPage {
                     SectionTitle { text: "加密库" }
                     SectionCard {
+                        SettingRow {
+                            title: "修改主密码"
+                            description: cloudSyncController.cloudLinked
+                                         ? "同时更新云端账号凭据，其他设备需输入新主密码后继续同步"
+                                         : "重新包装加密密钥，数据本身无需重新加密"
+                            GlassButton {
+                                text: "修改…"
+                                implicitWidth: 88
+                                implicitHeight: 30
+                                onClicked: {
+                                    root.close()
+                                    root.requestChangePassword()
+                                }
+                            }
+                        }
+                        RowDivider {}
                         SettingRow {
                             title: "锁定加密库"
                             description: "立即清除内存中的密钥并返回解锁界面"

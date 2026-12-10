@@ -49,6 +49,13 @@ public:
 
     [[nodiscard]] storage::VaultStore* store() const noexcept { return store_.get(); }
 
+    /// Applies a prepared master password change and keeps a remembered DPAPI credential in
+    /// step with it. Sets lastError and returns false on failure.
+    bool commitMasterPasswordChange(const storage::VaultStore::PreparedPasswordChange& prepared,
+                                    const QString& newPassword);
+    /// Adopts a header re-wrapped under a new master password on another device.
+    bool adoptRemoteHeader(const QString& headerJson, const QString& newPassword);
+
     Q_INVOKABLE QString createVault(const QString& masterPassword, bool rememberWithDpapi);
     Q_INVOKABLE void acknowledgeRecoveryKey();
     Q_INVOKABLE bool restoreFromRemoteHeader(const QString& headerJson,

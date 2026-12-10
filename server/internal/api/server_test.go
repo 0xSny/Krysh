@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -454,5 +455,192 @@ func TestFakePreloginUUIDv7PrefixAtomicRegisterAndHeaderValidation(t *testing.T)
 	_ = badHdr.Body.Close()
 	if badHdr.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for header_json: null, got %d", badHdr.StatusCode)
+	}
+}
+
+func fakeVaultTimestampMs(t *testing.T, vaultID string) uint64 {
+	t.Helper()
+	hexTs := strings.ReplaceAll(vaultID, "-", "")[:12]
+	var ms uint64
+	if _, err := fmt.Sscanf(hexTs, "%x", &ms); err != nil {
+		t.Fatalf("parse UUIDv7 timestamp from %q: %v", vaultID, err)
+	}
+	return ms
+}
+
+func TestFakePreloginNeverClaimsFutureAndCoversRecentRegistrations(t *testing.T) {
+	st, _ := store.OpenFileStore(t.TempDir())
+	tm := auth.NewTokenManager("test-secret-32-bytes-minimum-len", time.Hour)
+	srv := NewServer(st, tm, Config{AllowRegister: true, DisableRateLimit: true})
+
+	at := func(now time.Time) func() time.Time { return func() time.Time { return now } }
+	legacyEnd := uint64(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
+
+	// Before 2026 every decoy stays in the legacy window.
+	srv.now = at(time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC))
+	for i := 0; i < 200; i++ {
+		ms := fakeVaultTimestampMs(t, srv.fakePreloginResponse(fmt.Sprintf("ghost-%d", i)).VaultID)
+		if ms >= legacyEnd {
+			t.Fatalf("decoy before 2026 has timestamp %d past legacy window", ms)
+		}
+	}
+
+	// Later, decoys never claim a future creation time, and some fall after the legacy
+	// window, so recently registered real vaults are not distinguishable by timestamp alone.
+	now := time.Date(2030, 6, 1, 0, 0, 0, 0, time.UTC)
+	srv.now = at(now)
+	recent := 0
+	for i := 0; i < 200; i++ {
+		resp := srv.fakePreloginResponse(fmt.Sprintf("ghost-%d", i))
+		ms := fakeVaultTimestampMs(t, resp.VaultID)
+		if ms > uint64(now.UnixMilli()) {
+			t.Fatalf("decoy claims future timestamp %d", ms)
+		}
+		if ms >= legacyEnd {
+			recent++
+		}
+		if again := srv.fakePreloginResponse(fmt.Sprintf("ghost-%d", i)); again != resp {
+			t.Fatalf("decoy must be deterministic: %+v vs %+v", resp, again)
+		}
+		if !strings.HasPrefix(resp.VaultID, "01") || resp.VaultID[14] != '7' {
+			t.Fatalf("decoy is not a UUIDv7-shaped vault id: %q", resp.VaultID)
+		}
+	}
+	if recent == 0 {
+		t.Fatal("expected some decoys with post-2026 timestamps by 2030")
+	}
+}
+
+func decodeBody(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	defer func() { _ = resp.Body.Close() }()
+	var obj map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&obj)
+	return obj
+}
+
+func TestChangePasswordRotatesCredentialRevokesTokensAndBlocksStaleHeader(t *testing.T) {
+	st, _ := store.OpenFileStore(t.TempDir())
+	tm := auth.NewTokenManager("test-secret-32-bytes-minimum-len", time.Hour)
+	srv := NewServer(st, tm, Config{AllowRegister: true, DisableRateLimit: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := ts.Client()
+
+	vaultID := "0193f1a2-0000-7000-8000-0000000000d1"
+	header := func(salt string) json.RawMessage {
+		return json.RawMessage(`{"header_version":1,"vault_id":"` + vaultID + `","salt_b64":"` + salt +
+			`","kdf":{"algorithm":"argon2id13","opslimit":2,"memlimit":67108864}}`)
+	}
+	oldHash, newHash := strings.Repeat("01", 32), strings.Repeat("02", 32)
+
+	reg := doJSON(t, client, "POST", ts.URL+"/v1/auth/register", "", map[string]any{
+		"username": "carol", "auth_hash_hex": oldHash, "device_id": "dev-a",
+		"vault_id": vaultID, "header_json": header("b2xkc2FsdA=="),
+	})
+	oldTok, _ := decodeBody(t, reg)["token"].(string)
+	if reg.StatusCode != http.StatusCreated || oldTok == "" {
+		t.Fatalf("register status=%d", reg.StatusCode)
+	}
+
+	// Wrong old credential is rejected and changes nothing.
+	bad := doJSON(t, client, "POST", ts.URL+"/v1/auth/change-password", "", map[string]any{
+		"username": "carol", "old_auth_hash_hex": strings.Repeat("ff", 32), "new_auth_hash_hex": newHash,
+		"vault_id": vaultID, "header_json": header("bmV3c2FsdA=="),
+	})
+	_ = bad.Body.Close()
+	if bad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong old credential, got %d", bad.StatusCode)
+	}
+
+	ok := doJSON(t, client, "POST", ts.URL+"/v1/auth/change-password", "", map[string]any{
+		"username": "carol", "old_auth_hash_hex": oldHash, "new_auth_hash_hex": newHash,
+		"device_id": "dev-a", "vault_id": vaultID, "header_json": header("bmV3c2FsdA=="),
+	})
+	newTok, _ := decodeBody(t, ok)["token"].(string)
+	if ok.StatusCode != http.StatusOK || newTok == "" {
+		t.Fatalf("change-password status=%d", ok.StatusCode)
+	}
+
+	// Old sessions are revoked, the new token works.
+	pull := func(tok string) int {
+		r := doJSON(t, client, "POST", ts.URL+"/v1/sync/pull", tok, map[string]any{"vault_id": vaultID, "cursor": "0"})
+		_ = r.Body.Close()
+		return r.StatusCode
+	}
+	if code := pull(oldTok); code != http.StatusUnauthorized {
+		t.Fatalf("old token should be revoked, got %d", code)
+	}
+	if code := pull(newTok); code != http.StatusOK {
+		t.Fatalf("new token should work, got %d", code)
+	}
+
+	// Login only accepts the new credential; prelogin serves the new salt.
+	for hash, want := range map[string]int{oldHash: http.StatusUnauthorized, newHash: http.StatusOK} {
+		r := doJSON(t, client, "POST", ts.URL+"/v1/auth/login", "", map[string]any{"username": "carol", "auth_hash_hex": hash})
+		_ = r.Body.Close()
+		if r.StatusCode != want {
+			t.Fatalf("login with %s...: got %d want %d", hash[:4], r.StatusCode, want)
+		}
+	}
+	pre := decodeBody(t, doJSON(t, client, "POST", ts.URL+"/v1/auth/prelogin", "", map[string]any{"username": "carol"}))
+	if pre["salt_b64"] != "bmV3c2FsdA==" {
+		t.Fatalf("prelogin should serve new salt, got %v", pre["salt_b64"])
+	}
+
+	// A device still holding the old header cannot revert the password change.
+	stale := doJSON(t, client, "PUT", ts.URL+"/v1/vault/header", newTok, map[string]any{
+		"vault_id": vaultID, "header_json": header("b2xkc2FsdA=="),
+	})
+	_ = stale.Body.Close()
+	if stale.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for stale header upload, got %d", stale.StatusCode)
+	}
+	same := doJSON(t, client, "PUT", ts.URL+"/v1/vault/header", newTok, map[string]any{
+		"vault_id": vaultID, "header_json": header("bmV3c2FsdA=="),
+	})
+	_ = same.Body.Close()
+	if same.StatusCode != http.StatusOK {
+		t.Fatalf("re-uploading current header should succeed, got %d", same.StatusCode)
+	}
+}
+
+func TestPullPaginationOverHTTP(t *testing.T) {
+	st, _ := store.OpenFileStore(t.TempDir())
+	tm := auth.NewTokenManager("test-secret-32-bytes-minimum-len", time.Hour)
+	srv := NewServer(st, tm, Config{AllowRegister: true, DisableRateLimit: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := ts.Client()
+
+	reg := doJSON(t, client, "POST", ts.URL+"/v1/auth/register", "", map[string]any{
+		"username": "dave", "auth_hash_hex": strings.Repeat("03", 32),
+	})
+	tok, _ := decodeBody(t, reg)["token"].(string)
+	vaultID := "0193f1a2-0000-7000-8000-0000000000e1"
+	var recs []store.SyncRecord
+	for i := 0; i < 7; i++ {
+		recs = append(recs, store.SyncRecord{
+			ID: fmt.Sprintf("h-%d", i), VaultID: vaultID, EntityType: "host", SchemaVersion: 1,
+			Version: 1, KeyVersion: 1, NonceB64: "bm9uY2U=", CiphertextB64: "Y2lwaGVy",
+		})
+	}
+	push := doJSON(t, client, "POST", ts.URL+"/v1/sync/push", tok, map[string]any{"vault_id": vaultID, "records": recs})
+	_ = push.Body.Close()
+
+	cursor, total := "0", 0
+	for i := 0; i < 10; i++ {
+		r := doJSON(t, client, "POST", ts.URL+"/v1/sync/pull", tok, map[string]any{"vault_id": vaultID, "cursor": cursor, "limit": 3})
+		var out store.PullOutcome
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		total += len(out.Records)
+		cursor = out.NextCursor
+		if !out.HasMore {
+			break
+		}
+	}
+	if total != 7 || cursor != "7" {
+		t.Fatalf("expected 7 records ending at cursor 7, got %d at %s", total, cursor)
 	}
 }

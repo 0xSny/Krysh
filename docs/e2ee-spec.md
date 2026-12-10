@@ -117,8 +117,10 @@
   - 对普通记录：标记冲突统计，供上层展示或按策略合并。
 
 ### 5.3 M4 Go 服务端接口契约（`ISyncTransport`）
-- `POST /v1/auth/prelogin`：仅返回派生认证密钥所需的最小参数（`vault_id`、`salt_b64`、`kdf`），绝不返回 `wrapped_vdk_mk` 等密钥信封密文，且对不存在用户返回确定性伪造参数以防账号枚举。
+- `POST /v1/auth/prelogin`：仅返回派生认证密钥所需的最小参数（`vault_id`、`salt_b64`、`kdf`），绝不返回 `wrapped_vdk_mk` 等密钥信封密文，且对不存在用户返回确定性伪造参数以防账号枚举（伪造 `vault_id` 的 UUIDv7 时间戳不会晚于当前时间，并会随时间推移落入近期区间，避免近期注册的真实账号仅凭时间戳即可被识别）。客户端必须拒绝低于 `argon2id13` interactive 档位（`opslimit ≥ 2`、`memlimit ≥ 64 MiB`）的 prelogin KDF 参数，防止恶意服务端降级 KDF 后离线爆破回传的认证哈希。
+- `POST /v1/auth/change-password`：以旧 `auth_hash_hex` 鉴权（不接受仅凭令牌），原子替换登录凭据与按新主密码重新包装的 Vault Header，并提升账号的鉴权纪元（auth epoch），此前签发的所有令牌立即失效，返回调用设备的新令牌。VDK 不变，密文记录无需重新加密。
 - `GET /v1/vault/header`：鉴权后获取完整的 `vault.header.json`（含 `wrapped_vdk_mk` 与 `wrapped_vdk_recovery`）。
-- `POST /v1/sync/pull`：携带 `cursor` 拉取增量密文记录集合及新 `cursor`。
+- `PUT /v1/vault/header`：上传 Header；内容等价时为空操作；若 `salt_b64` 与服务端现有 Header 不同（即主密码已在其他设备修改）返回 `409`，防止仍持旧密码的设备把 Header 回滚。该设备需输入新主密码，校验其解出的 VDK 与本地一致后采用云端 Header。
+- `POST /v1/sync/pull`：携带 `cursor`（可选 `limit`，默认 500、上限 1000，单页约 4 MiB）分页拉取增量密文；响应含 `next_cursor` 与 `has_more`，客户端在 `has_more` 为真时从 `next_cursor` 继续拉取。
 - `POST /v1/sync/push`：批量提交 `dirty` 密文记录，服务端基于 `base_version` 执行乐观锁校验，冲突返回 `409`。
 - `GET /v1/sync/events`：SSE 事件流，通知在线设备立即执行增量 `pull`。
