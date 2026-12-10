@@ -396,6 +396,15 @@ Dialog {
                         }
                         RowDivider {}
                         SettingRow {
+                            title: "Ctrl+V 直接粘贴"
+                            description: "与 Windows Terminal 一致，兼容 Win+V 剪贴板历史；关闭后 Ctrl+V 发送 ^V 给终端"
+                            GlassSwitch {
+                                checked: keybindings.ctrlVPastes
+                                onToggled: keybindings.ctrlVPastes = checked
+                            }
+                        }
+                        RowDivider {}
+                        SettingRow {
                             title: "右键复制 / 粘贴"
                             description: "有选区时右键复制，否则粘贴剪贴板内容"
                             GlassSwitch {

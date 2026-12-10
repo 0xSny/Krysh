@@ -79,6 +79,7 @@ KeybindingManager::KeybindingManager(QObject* parent) : QObject(parent) {
         a.current = stored.isValid() ? canonical(stored.toString()) : a.defaultSequence;
     }
     ctrl_c_copies_ = s.value(QStringLiteral("terminal/ctrlCCopiesSelection"), true).toBool();
+    ctrl_v_pastes_ = s.value(QStringLiteral("terminal/ctrlVPastes"), true).toBool();
     right_click_copy_paste_ = s.value(QStringLiteral("terminal/rightClickCopyPaste"), true).toBool();
 
     g_instance = this;
@@ -170,6 +171,13 @@ void KeybindingManager::setCtrlCCopiesSelection(bool on) {
     if (ctrl_c_copies_ == on) return;
     ctrl_c_copies_ = on;
     appSettings().setValue(QStringLiteral("terminal/ctrlCCopiesSelection"), on);
+    emit behaviorChanged();
+}
+
+void KeybindingManager::setCtrlVPastes(bool on) {
+    if (ctrl_v_pastes_ == on) return;
+    ctrl_v_pastes_ = on;
+    appSettings().setValue(QStringLiteral("terminal/ctrlVPastes"), on);
     emit behaviorChanged();
 }
 

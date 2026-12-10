@@ -221,6 +221,25 @@ void SessionManager::dispatchInput(TerminalTab* sourceTab, std::span<const std::
     }
 }
 
+void SessionManager::dispatchPaste(TerminalTab* sourceTab, std::string_view utf8Text) {
+    if (utf8Text.empty()) {
+        return;
+    }
+    if (broadcast_input_) {
+        for (TerminalTab* tab : tabs_) {
+            if (tab && tab->connected() && tab->screen()) {
+                const auto bytes = tab->screen()->encode_paste(utf8Text);
+                tab->sendBytes(bytes);
+            }
+        }
+        return;
+    }
+    if (sourceTab && sourceTab->screen()) {
+        const auto bytes = sourceTab->screen()->encode_paste(utf8Text);
+        sourceTab->sendBytes(bytes);
+    }
+}
+
 std::vector<model::KnownHostEntity> SessionManager::snapshotKnownHosts() const {
     std::vector<model::KnownHostEntity> out;
     if (!vault_ || !vault_->store()) {

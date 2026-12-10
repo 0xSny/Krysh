@@ -134,6 +134,26 @@ TEST_CASE("TerminalScreen encodes keys and bracketed paste", "[terminal]") {
     REQUIRE_FALSE(screen.is_bracketed_paste());
     screen.feed("\x1b[?2004h...\x1b[?2004l");
     REQUIRE_FALSE(screen.is_bracketed_paste());
+
+    // Multi-parameter DECSET/DECRST
+    screen.feed("\x1b[?1004;2004h");
+    REQUIRE(screen.is_bracketed_paste());
+    screen.feed("\x1b[?1004;2004l");
+    REQUIRE_FALSE(screen.is_bracketed_paste());
+
+    // DECSTR soft reset disables bracketed paste and subsequent feeds stay disabled
+    screen.feed("\x1b[?2004h");
+    REQUIRE(screen.is_bracketed_paste());
+    screen.feed("\x1b[!p");
+    REQUIRE_FALSE(screen.is_bracketed_paste());
+    screen.feed("ok");
+    REQUIRE_FALSE(screen.is_bracketed_paste());
+
+    // RIS full reset disables bracketed paste
+    screen.feed("\x1b[?2004h");
+    REQUIRE(screen.is_bracketed_paste());
+    screen.feed("\x1b" "c");
+    REQUIRE_FALSE(screen.is_bracketed_paste());
 }
 
 TEST_CASE("TerminalScreen clamps huge dimensions, prevents reentrant renderer deadlock, takes atomic snapshots, and sanitizes bracketed paste",
@@ -174,11 +194,31 @@ TEST_CASE("TerminalScreen clamps huge dimensions, prevents reentrant renderer de
     REQUIRE(snap.lines[0].cells.size() == 80);
     REQUIRE(snap.lines[0].cells[0].utf8 == "h");
 
-    // Bracketed paste sanitization strips embedded end-paste sequences
+    // Bracketed paste sanitization strips embedded end-paste sequences (7-bit and 8-bit C1)
     screen.feed("\x1b[?2004h");
     auto pasted = screen.encode_paste("safe\x1b[201~;rm -rf /");
     const std::string pasted_str(pasted.begin(), pasted.end());
     REQUIRE(pasted_str == "\x1b[200~safe;rm -rf /\x1b[201~");
+
+    // C1 CSI in UTF-8 is U+009B = C2 9B
+    auto pasted_c1 = screen.encode_paste("safe\xc2\x9b" "201~;rm -rf /");
+    const std::string pasted_c1_str(pasted_c1.begin(), pasted_c1.end());
+    REQUIRE(pasted_c1_str == "\x1b[200~safe;rm -rf /\x1b[201~");
+
+    // A 0x9B continuation byte inside a normal character must be preserved ("Û" = C3 9B)
+    auto pasted_u = screen.encode_paste("\xc3\x9b" "201~");
+    const std::string pasted_u_str(pasted_u.begin(), pasted_u.end());
+    REQUIRE(pasted_u_str == "\x1b[200~\xc3\x9b" "201~\x1b[201~");
+
+    // Removing a C1 marker must not splice its neighbours into a 7-bit one, and vice versa
+    for (const std::string payload : {std::string("a\x1b[20\xc2\x9b" "201~1~b"),
+                                      std::string("a\xc2\x9b" "20\x1b[201~1~b")}) {
+        auto mixed = screen.encode_paste(payload);
+        const std::string mixed_str(mixed.begin(), mixed.end());
+        const std::string inner = mixed_str.substr(6, mixed_str.size() - 12);
+        CHECK(inner.find("\x1b[201~") == std::string::npos);
+        CHECK(inner.find("\xc2\x9b" "201~") == std::string::npos);
+    }
 
     // Removing one end marker must not splice its neighbours into a new one
     // ("\x1b[20" + "\x1b[201~" + "1~" collapses to "\x1b[201~"), including nested layers.

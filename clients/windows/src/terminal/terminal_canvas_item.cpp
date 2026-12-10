@@ -724,6 +724,14 @@ void TerminalCanvasItem::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
+    // Windows Terminal convention: plain Ctrl+V pastes directly (also enables Win+V clipboard
+    // history and prevents sending stray ^V / readline quoted-insert before a paste).
+    if ((!keys || keys->ctrlVPastes()) && ctrl && !shift && !alt &&
+        event->key() == Qt::Key_V) {
+        pasteClipboard();
+        event->accept();
+        return;
+    }
 
     // Ignore pure modifier presses so Ctrl+Shift+C works while scrolled back in history.
     const int k = event->key();
@@ -1232,9 +1240,13 @@ void TerminalCanvasItem::pasteClipboard() {
     text.replace(QLatin1Char('\n'), QLatin1Char('\r'));
     scrollToBottom();
     const QByteArray u8 = text.toUtf8();
-    const auto bytes = tab_->screen()->encode_paste(
-        std::string_view(u8.constData(), static_cast<std::size_t>(u8.size())));
-    sendInput(bytes);
+    const std::string_view view(u8.constData(), static_cast<std::size_t>(u8.size()));
+    if (auto* mgr = qobject_cast<SessionManager*>(session_mgr_)) {
+        mgr->dispatchPaste(tab_, view);
+    } else {
+        const auto bytes = tab_->screen()->encode_paste(view);
+        sendInput(bytes);
+    }
 }
 
 void TerminalCanvasItem::scrollToBottom() {

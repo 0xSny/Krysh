@@ -117,6 +117,7 @@ private:
     void mark_all_dirty_locked();
     void dispatch_events(PendingEvents& events, const OutputCallback& out_cb) const;
     TerminalLine read_live_row_locked(int row) const;
+    [[nodiscard]] bool query_vterm_bracketed_paste_locked() const;
 
     friend struct VTermBridge;
 
@@ -134,7 +135,6 @@ private:
     std::string title_;
     bool alt_screen_ = false;
     bool bracketed_paste_ = false;
-    std::string paste_scan_tail_;
 
     std::vector<ITerminalRenderer*> renderers_;
     OutputCallback output_cb_;

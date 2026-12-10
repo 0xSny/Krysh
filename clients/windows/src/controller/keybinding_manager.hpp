@@ -29,6 +29,9 @@ class KeybindingManager final : public QObject {
     /// Windows Terminal convention: plain Ctrl+C copies when text is selected, otherwise SIGINT.
     Q_PROPERTY(bool ctrlCCopiesSelection READ ctrlCCopiesSelection WRITE setCtrlCCopiesSelection
                    NOTIFY behaviorChanged)
+    /// Windows Terminal convention: plain Ctrl+V pastes directly (also enables Win+V clipboard
+    /// history and avoids sending ^V / readline quoted-insert before a paste).
+    Q_PROPERTY(bool ctrlVPastes READ ctrlVPastes WRITE setCtrlVPastes NOTIFY behaviorChanged)
     /// PuTTY convention: right click copies the selection, or pastes when nothing is selected.
     Q_PROPERTY(bool rightClickCopyPaste READ rightClickCopyPaste WRITE setRightClickCopyPaste
                    NOTIFY behaviorChanged)
@@ -47,6 +50,8 @@ public:
 
     [[nodiscard]] bool ctrlCCopiesSelection() const noexcept { return ctrl_c_copies_; }
     void setCtrlCCopiesSelection(bool on);
+    [[nodiscard]] bool ctrlVPastes() const noexcept { return ctrl_v_pastes_; }
+    void setCtrlVPastes(bool on);
     [[nodiscard]] bool rightClickCopyPaste() const noexcept { return right_click_copy_paste_; }
     void setRightClickCopyPaste(bool on);
 
@@ -89,6 +94,7 @@ private:
 
     std::vector<Action> actions_;
     bool ctrl_c_copies_ = true;
+    bool ctrl_v_pastes_ = true;
     bool right_click_copy_paste_ = true;
 };
 

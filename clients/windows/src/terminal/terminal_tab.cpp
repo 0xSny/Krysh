@@ -382,6 +382,7 @@ void TerminalTab::feedNotice(const QString& text) {
 
 void TerminalTab::reconnect() {
     disconnectSession();
+    resetRemoteModes();
     start();
 }
 

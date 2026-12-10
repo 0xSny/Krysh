@@ -10,6 +10,7 @@
 #include <atomic>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -61,6 +62,7 @@ public:
     void setAutoReconnect(bool on);
 
     void dispatchInput(TerminalTab* sourceTab, std::span<const std::uint8_t> bytes);
+    void dispatchPaste(TerminalTab* sourceTab, std::string_view utf8Text);
 
     Q_INVOKABLE bool connectHost(const QString& hostId, const QString& overridePassword = {});
     Q_INVOKABLE bool quickConnect(const QString& host,

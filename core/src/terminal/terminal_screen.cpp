@@ -527,37 +527,12 @@ void TerminalScreen::feed(std::span<const std::uint8_t> bytes) {
         if (!vt_ || !screen_) {
             return;
         }
-        // Track DECSET/DECRST 2004 chronologically across packet boundaries.
-        std::string scan = paste_scan_tail_;
-        scan.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        constexpr std::string_view kEnableSeq = "\x1b[?2004h";
-        constexpr std::string_view kDisableSeq = "\x1b[?2004l";
-        std::size_t pos = 0;
-        while (pos < scan.size()) {
-            const std::size_t p_en = scan.find(kEnableSeq, pos);
-            const std::size_t p_dis = scan.find(kDisableSeq, pos);
-            if (p_en == std::string::npos && p_dis == std::string::npos) {
-                break;
-            }
-            if (p_en != std::string::npos && (p_dis == std::string::npos || p_en < p_dis)) {
-                bracketed_paste_ = true;
-                pos = p_en + kEnableSeq.size();
-            } else {
-                bracketed_paste_ = false;
-                pos = p_dis + kDisableSeq.size();
-            }
-        }
-        if (scan.size() > 16) {
-            paste_scan_tail_ = scan.substr(scan.size() - 16);
-        } else {
-            paste_scan_tail_ = std::move(scan);
-        }
-
         {
             ScopedPointerReset<PendingEvents> guard(active_events_, &events);
             vterm_input_write(vt_, reinterpret_cast<const char*>(bytes.data()), bytes.size());
             vterm_screen_flush_damage(screen_);
         }
+        bracketed_paste_ = query_vterm_bracketed_paste_locked();
 
         for (int r = 0; r < rows_; ++r) {
             if (dirty_rows_[static_cast<std::size_t>(r)]) {
@@ -843,6 +818,16 @@ std::vector<std::uint8_t> TerminalScreen::encode_key(KeyCode key,
     return out;
 }
 
+bool TerminalScreen::query_vterm_bracketed_paste_locked() const {
+    if (!vt_) {
+        return false;
+    }
+    std::vector<std::uint8_t> probe;
+    ScopedPointerReset<std::vector<std::uint8_t>> guard(active_encode_buf_, &probe);
+    vterm_keyboard_start_paste(vt_);
+    return !probe.empty();
+}
+
 std::vector<std::uint8_t> TerminalScreen::encode_paste(std::string_view utf8_text) const {
     std::lock_guard lock(mutex_);
     std::vector<std::uint8_t> out;
@@ -854,15 +839,24 @@ std::vector<std::uint8_t> TerminalScreen::encode_paste(std::string_view utf8_tex
             ScopedPointerReset<std::vector<std::uint8_t>> guard(active_encode_buf_, &out);
             vterm_keyboard_start_paste(vt_);
         }
-        // Strip bracketed-paste end sequences to prevent command injection from clipboard text.
-        // Erasing one occurrence can splice its neighbours into a new one that starts before
-        // `pos` (e.g. "\x1b[20" + "\x1b[201~" + "1~"), so resume the search far enough back.
+        // Strip bracketed-paste end sequences to prevent command injection from clipboard text:
+        // the 7-bit form ESC [ 201 ~ and the C1 CSI form, which in UTF-8 is U+009B (C2 9B).
+        // A bare 0x9B byte is only ever a UTF-8 continuation byte here (e.g. "Û" = C3 9B), so
+        // matching it alone would corrupt legitimate text. Erasing one occurrence can splice
+        // its neighbours into a new one (of either form) that starts before `pos`, so resume
+        // the search far enough back and repeat until neither form remains.
         std::string sanitized(utf8_text);
-        constexpr std::string_view kEndPaste = "\x1b[201~";
-        for (std::size_t pos = sanitized.find(kEndPaste); pos != std::string::npos;
-             pos = sanitized.find(kEndPaste, pos)) {
-            sanitized.erase(pos, kEndPaste.size());
-            pos = pos >= kEndPaste.size() - 1 ? pos - (kEndPaste.size() - 1) : 0;
+        auto strip_seq = [](std::string& s, std::string_view marker) {
+            for (std::size_t pos = s.find(marker); pos != std::string::npos;
+                 pos = s.find(marker, pos)) {
+                s.erase(pos, marker.size());
+                pos = pos >= marker.size() - 1 ? pos - (marker.size() - 1) : 0;
+            }
+        };
+        for (std::size_t before = std::string::npos; before != sanitized.size();) {
+            before = sanitized.size();
+            strip_seq(sanitized, "\x1b[201~");
+            strip_seq(sanitized, "\xc2\x9b" "201~");
         }
         out.insert(out.end(),
                    reinterpret_cast<const std::uint8_t*>(sanitized.data()),
