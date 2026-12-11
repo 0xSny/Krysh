@@ -111,6 +111,86 @@ inline void wait_socket(SocketHandle s, bool want_write, int timeout_ms) {
 }
 #endif
 
+/// Lets other threads cut a worker's socket wait short (e.g. a keystroke was queued) instead
+/// of the worker noticing on its next poll timeout. It is a loopback UDP socket connected to
+/// itself: WSAPoll cannot wait on pipes, but it can wait on a second socket.
+class SocketWaker {
+public:
+    SocketWaker() {
+        SocketHandle s = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (s == kInvalidSocket) {
+            return;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t len = sizeof(addr);
+        if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0 ||
+            ::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            !set_nonblocking(s, true)) {
+            close_socket(s);
+            return;
+        }
+        sock_ = s;
+    }
+    ~SocketWaker() { close_socket(sock_); }
+    SocketWaker(const SocketWaker&) = delete;
+    SocketWaker& operator=(const SocketWaker&) = delete;
+
+    [[nodiscard]] SocketHandle handle() const noexcept { return sock_; }
+
+    /// Any thread. At most one wake-up datagram is in flight at a time.
+    void wake() noexcept {
+        if (sock_ == kInvalidSocket || pending_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        const char b = 1;
+        (void)::send(sock_, &b, 1, 0);
+    }
+
+    /// Worker thread, after waking and before it looks at the work queues: anything queued
+    /// before a wake() it misses here is still picked up by that queue check.
+    void drain() noexcept {
+        if (sock_ == kInvalidSocket) {
+            return;
+        }
+        pending_.store(false, std::memory_order_release);
+        char buf[64];
+        while (::recv(sock_, buf, sizeof(buf), 0) > 0) {
+        }
+    }
+
+private:
+    SocketHandle sock_ = kInvalidSocket;
+    std::atomic<bool> pending_{false};
+};
+
+/// Like wait_socket, but also returns as soon as `waker` is woken.
+inline void wait_socket_or_wake(SocketHandle s, bool want_write, int timeout_ms, SocketWaker* waker) {
+    if (!waker || waker->handle() == kInvalidSocket) {
+        wait_socket(s, want_write, timeout_ms);
+        return;
+    }
+#ifdef _WIN32
+    WSAPOLLFD pfd[2]{};
+    pfd[0].fd = s;
+    pfd[0].events = static_cast<SHORT>(POLLRDNORM | (want_write ? POLLWRNORM : 0));
+    pfd[1].fd = waker->handle();
+    pfd[1].events = POLLRDNORM;
+    WSAPoll(pfd, 2, timeout_ms);
+#else
+    struct pollfd pfd[2]{};
+    pfd[0].fd = s;
+    pfd[0].events = static_cast<short>(POLLIN | (want_write ? POLLOUT : 0));
+    pfd[1].fd = waker->handle();
+    pfd[1].events = POLLIN;
+    ::poll(pfd, 2, timeout_ms);
+#endif
+    waker->drain();
+}
+
 inline bool ensure_libssh2_initialized() {
     static std::once_flag init_once;
     static bool init_ok = false;

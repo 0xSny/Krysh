@@ -33,7 +33,11 @@ Result<SocketHandle> connect_tcp_interruptible(const std::string& host,
 
 }  // namespace
 
-SshSession::SshSession() = default;
+SshSession::SshSession() {
+    if (detail::ensure_libssh2_initialized()) {  // also starts Winsock for the waker socket
+        waker_ = std::make_unique<detail::SocketWaker>();
+    }
+}
 
 SshSession::~SshSession() {
     disconnect();
@@ -92,8 +96,13 @@ void SshSession::write(std::span<const std::uint8_t> bytes) {
     if (bytes.empty() || stop_requested_.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard lock(tx_mutex_);
-    tx_queue_.emplace_back(bytes.begin(), bytes.end());
+    {
+        std::lock_guard lock(tx_mutex_);
+        tx_queue_.emplace_back(bytes.begin(), bytes.end());
+    }
+    if (waker_) {
+        waker_->wake();
+    }
 }
 
 void SshSession::write(std::string_view text) {
@@ -105,12 +114,20 @@ void SshSession::resize(int cols, int rows) {
     if (cols <= 0 || rows <= 0) {
         return;
     }
-    std::lock_guard lock(tx_mutex_);
-    pending_resize_ = std::make_pair(cols, rows);
+    {
+        std::lock_guard lock(tx_mutex_);
+        pending_resize_ = std::make_pair(cols, rows);
+    }
+    if (waker_) {
+        waker_->wake();
+    }
 }
 
 void SshSession::disconnect() {
     stop_requested_.store(true, std::memory_order_release);
+    if (waker_) {
+        waker_->wake();
+    }
     std::thread to_join;
     {
         std::lock_guard lock(thread_mutex_);
@@ -457,7 +474,9 @@ void SshSession::worker_main(SshConnectConfig config, SshCallbacks callbacks) {
         if (!did_work) {
             const bool want_write =
                 (libssh2_session_block_directions(session) & LIBSSH2_SESSION_BLOCK_OUTBOUND) != 0;
-            detail::wait_socket(sock, want_write, 10);
+            // Socket activity or a wake (input / resize / stop queued) ends the wait at once;
+            // the timeout only paces keepalive checks.
+            detail::wait_socket_or_wake(sock, want_write, 50, waker_.get());
         }
     }
 

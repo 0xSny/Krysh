@@ -32,4 +32,14 @@ QtObject {
     readonly property int radiusLg: 10
     readonly property int radiusMd: 8
     readonly property int radiusSm: 6
+
+    // Motion. Main.qml mirrors Windows' "Animation effects" setting into motionEnabled; when it is
+    // off every duration collapses to 0 so transitions jump straight to their end state.
+    property bool motionEnabled: true
+    readonly property int motionFast: motionEnabled ? 120 : 0
+    readonly property int motionNormal: motionEnabled ? 180 : 0
+    readonly property int motionSlow: motionEnabled ? 240 : 0
+    readonly property int easeEnter: Easing.OutCubic
+    readonly property int easeExit: Easing.InCubic
+    readonly property int easeMove: Easing.OutQuart
 }

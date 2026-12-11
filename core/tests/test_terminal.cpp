@@ -4,6 +4,8 @@
 #include "krysh/terminal/terminal_screen.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -268,3 +270,121 @@ TEST_CASE("TerminalScreen find_all searches scrollback and live rows with column
     CHECK(screen.find_all("error", false, 2).size() == 2);
 }
 
+
+namespace {
+
+struct NullRenderer final : krysh::terminal::ITerminalRenderer {
+    void on_screen_damaged(std::span<const int>) override {}
+    void on_scrollback_changed(int) override {}
+    void on_cursor_changed(const krysh::terminal::CursorState&) override {}
+    void on_title_changed(std::string_view) override {}
+    void on_bell() override {}
+    void request_full_repaint() override {}
+};
+
+std::string render_row_text(const krysh::terminal::RenderRow& row) {
+    std::string out;
+    for (const auto& cell : row.cells) {
+        for (std::uint32_t cp : cell.chars) {
+            if (cp == 0) break;
+            if (cp < 0x80) out.push_back(static_cast<char>(cp));
+            else out += "\xEF\xBF\xBD";  // stand-in; only equality matters
+        }
+        out.push_back(cell.chars[0] == 0 ? '.' : '|');
+        out.push_back(static_cast<char>('0' + static_cast<int>(cell.fg.kind)));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("take_render_update replays to the same frame as a full snapshot", "[terminal]") {
+    krysh::terminal::TerminalScreen screen(24, 6, 50);
+    NullRenderer renderer;
+    screen.add_renderer(&renderer);
+
+    // A renderer-side model of the drawn frame, updated only from take_render_update.
+    std::vector<std::string> frame;
+    int scroll_frames = 0;
+    auto apply = [&](const krysh::terminal::TerminalScreen::RenderUpdate& up) {
+        if (up.full) {
+            REQUIRE(static_cast<int>(up.lines.size()) == up.rows);
+            frame.assign(static_cast<std::size_t>(up.rows), {});
+        } else if (up.scroll_up > 0) {
+            REQUIRE(up.scroll_up < up.rows);
+            ++scroll_frames;
+            frame.erase(frame.begin(), frame.begin() + up.scroll_up);
+            frame.resize(static_cast<std::size_t>(up.rows));
+        }
+        for (const auto& line : up.lines) {
+            frame[static_cast<std::size_t>(line.row)] = render_row_text(line);
+        }
+    };
+    auto expected = [&]() {
+        NullRenderer probe;
+        screen.add_renderer(&probe);
+        auto full = screen.take_render_update(&probe, 0, true);
+        screen.remove_renderer(&probe);
+        std::vector<std::string> rows;
+        for (const auto& line : full.lines) rows.push_back(render_row_text(line));
+        return rows;
+    };
+
+    auto first = screen.take_render_update(&renderer, 0, false);
+    REQUIRE(first.full);
+    apply(first);
+
+    // Nothing happened: nothing to draw.
+    REQUIRE(screen.take_render_update(&renderer, 0, false).lines.empty());
+
+    // Typing one character touches one row.
+    screen.feed("x");
+    auto typed = screen.take_render_update(&renderer, 0, false);
+    REQUIRE_FALSE(typed.full);
+    REQUIRE(typed.lines.size() == 1);
+    apply(typed);
+    REQUIRE(frame == expected());
+
+    std::mt19937 rng(1234);
+    const char* pieces[] = {"hello ", "\r\n", "\x1b[31mred\x1b[0m", "\x1b[2K", "\x1b[H", "\x1b[3;1H",
+                            "\x1b[2J", "tab\there", "\x1b[1;4r", "\x1b[r", "\x1b[5S", "\x1b[2T",
+                            "\x1b[?1049h", "\x1b[?1049l", "\xe4\xb8\xad\xe6\x96\x87", "\x1b[L", "\x1b[M"};
+    for (int step = 0; step < 600; ++step) {
+        std::string chunk;
+        const int n = 1 + static_cast<int>(rng() % 6);
+        for (int i = 0; i < n; ++i) {
+            chunk += pieces[rng() % std::size(pieces)];
+            chunk += "line" + std::to_string(step) + "\r\n";
+        }
+        screen.feed(chunk);
+        if (step % 97 == 0) {
+            screen.resize(20 + static_cast<int>(rng() % 10), 4 + static_cast<int>(rng() % 4));
+        }
+        apply(screen.take_render_update(&renderer, 0, false));
+        INFO("step " << step);
+        REQUIRE(frame == expected());
+    }
+    // Many steps scroll by less than a screen: the cheap shift path must have been exercised
+    // (larger scrolls legitimately fall back to full updates on this small screen).
+    REQUIRE(scroll_frames > 50);
+}
+
+TEST_CASE("Scrollback keeps content and wide characters after compact storage", "[terminal]") {
+    krysh::terminal::TerminalScreen screen(10, 3, 5);
+    for (int i = 0; i < 12; ++i) {
+        screen.feed("L" + std::to_string(i) + " \xe4\xb8\xad\r\n");
+    }
+    REQUIRE(screen.scrollback_size() == 5);  // capped, oldest evicted
+    const std::string all = screen.extract_text(0, 0, screen.scrollback_size() + 2, 10);
+    REQUIRE(all.find("L5 \xe4\xb8\xad") != std::string::npos);
+    REQUIRE(all.find("L4 ") == std::string::npos);
+    const auto hits = screen.find_all("\xe4\xb8\xad", true);
+    REQUIRE(hits.size() == 7);  // 5 in scrollback + 2 on screen
+    REQUIRE(hits.front().start_col == 3);
+    REQUIRE(hits.front().end_col == 5);  // wide char spans two cells
+    // Scrolled-back snapshot rows come from compact storage.
+    const auto snap = screen.snapshot(5);
+    REQUIRE(snap.lines[0].cells[0].utf8 == "L");
+    REQUIRE(snap.lines[0].cells[3].utf8 == "\xe4\xb8\xad");
+    REQUIRE(snap.lines[0].cells[4].width == 0);
+}

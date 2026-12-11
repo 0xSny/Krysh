@@ -3,11 +3,9 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // Single shared confirmation popup: ask(title, message, confirmText, callback[, danger]).
-Dialog {
+GlassDialog {
     id: root
-    modal: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-    anchors.centerIn: Overlay.overlay
     width: 400
     padding: 22
 
@@ -26,12 +24,8 @@ Dialog {
         open()
     }
 
-    onOpened: confirmBtn.forceActiveFocus()
+    onEntering: confirmBtn.forceActiveFocus()
     onClosed: pendingAction = null
-
-    Overlay.modal: Rectangle {
-        color: Qt.rgba(0.06, 0.09, 0.14, 0.24)
-    }
 
     background: GlassCard {
         fillColor: Theme.surfaceGlassStrong
