@@ -89,7 +89,7 @@ final class TerminalSessionModel: Identifiable {
         krysh_terminal_resize(p, Int32(cols), Int32(rows))
     }
 
-    private static let lifecycleQueue = DispatchQueue(label: "com.krysh.ssh.lifecycle")
+    fileprivate static let lifecycleQueue = DispatchQueue(label: "com.krysh.ssh.lifecycle")
 
     func disconnect() {
         userDisconnected = true
@@ -415,11 +415,12 @@ final class AppState {
             return resultBox.accepted ? 1 : 0
         }
 
+        let callbacks = cbs
         let vaultPtr = vault?.rawPointer
         TerminalSessionModel.lifecycleQueue.async {
             var outErr: UnsafeMutablePointer<CChar>?
             defer { krysh_string_free(outErr) }
-            let rc = krysh_terminal_connect_json(termPtr, vaultPtr, jsonStr, cbs, &outErr)
+            let rc = krysh_terminal_connect_json(termPtr, vaultPtr, jsonStr, callbacks, &outErr)
             let errMsg = outErr.map { String(cString: $0) }
             if let prevBoxPtr {
                 Unmanaged<CallbackBox>.fromOpaque(prevBoxPtr).release()

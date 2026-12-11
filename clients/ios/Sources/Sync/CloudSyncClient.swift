@@ -91,7 +91,7 @@ final class CloudSyncClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "vault_id": vaultId,
             "header_json": hdrObj,
-        ])
+        ] as [String: Any])
 
         let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -138,7 +138,7 @@ final class CloudSyncClient {
                 "vault_id": vaultId,
                 "cursor": current,
                 "limit": 500,
-            ])
+            ] as [String: Any])
 
             let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -176,7 +176,7 @@ final class CloudSyncClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "vault_id": vaultId,
             "records": recordsAny,
-        ])
+        ] as [String: Any])
 
         let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
