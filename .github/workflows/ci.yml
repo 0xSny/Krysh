@@ -49,8 +49,13 @@ jobs:
           git clone https://github.com/microsoft/vcpkg.git ~/vcpkg
           ~/vcpkg/bootstrap-vcpkg.sh -disableMetrics
           VCPKG_ROOT=~/vcpkg ./clients/ios/scripts/build_xcframework.sh
-          cd clients/ios && xcodegen generate
-          xcodebuild -project Krysh.xcodeproj -scheme Krysh -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Build app & package unsigned IPA
+        run: ./clients/ios/scripts/build_ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Krysh-iOS-unsigned
+          path: build/ios-ipa/Krysh-unsigned.ipa
+          if-no-files-found: error
       - name: Dump vcpkg logs on failure
         if: failure()
         run: |

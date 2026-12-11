@@ -55,7 +55,6 @@ rm -rf "${BUILD_ROOT}" "${OUT_DIR}/KryshCore.xcframework"
 mkdir -p "${OUT_DIR}"
 
 build_slice "device" "arm64-ios" "iphoneos" "arm64"
-build_slice "simulator" "arm64-ios-simulator" "iphonesimulator" "arm64"
 
 HEADERS_DIR="${BUILD_ROOT}/headers"
 mkdir -p "${HEADERS_DIR}/krysh"
@@ -69,7 +68,6 @@ EOF
 
 xcodebuild -create-xcframework \
   -library "${BUILD_ROOT}/device/libKryshCoreMerged.a" -headers "${HEADERS_DIR}" \
-  -library "${BUILD_ROOT}/simulator/libKryshCoreMerged.a" -headers "${HEADERS_DIR}" \
   -output "${OUT_DIR}/KryshCore.xcframework"
 
 echo "Generated ${OUT_DIR}/KryshCore.xcframework"
