@@ -1,0 +1,29 @@
+{
+  "name": "Krysh",
+  "message": "Krysh iOS 自动构建。IPA 未签名，请用自己的证书签名后安装。",
+  "identifier": "dev.krysh.source",
+  "sourceURL": "https://raw.githubusercontent.com/0xSny/Krysh/ios-source/source.json",
+  "sourceicon": "https://raw.githubusercontent.com/0xSny/Krysh/master/clients/ios/Resources/Assets.xcassets/AppIcon.appiconset/icon_1024.png",
+  "payURL": "",
+  "unlockURL": "",
+  "apps": [
+    {
+      "name": "Krysh",
+      "type": "1",
+      "bundleIdentifier": "dev.krysh.Krysh",
+      "developerName": "Krysh",
+      "version": "0.1.0.10",
+      "build": 10,
+      "minimumOSVersion": "17.0",
+      "versionDate": "2026-12-11T02:01:46Z",
+      "versionDescription": "iOS：CI 自动发布全能签软件源，并把交付方式写入 AGENTS.md",
+      "localizedDescription": "端到端加密的原生 SSH 客户端",
+      "lock": "0",
+      "downloadURL": "https://github.com/0xSny/Krysh/releases/download/ios-latest/Krysh-0.1.0.10.ipa",
+      "isLanZouCloud": "0",
+      "iconURL": "https://raw.githubusercontent.com/0xSny/Krysh/master/clients/ios/Resources/Assets.xcassets/AppIcon.appiconset/icon_1024.png",
+      "tintColor": "2F4A66",
+      "size": "5115171"
+    }
+  ]
+}
