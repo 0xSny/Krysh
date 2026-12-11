@@ -7,7 +7,7 @@
 ## 在 macOS 上构建与运行
 
 ```bash
-# 1. 安装依赖（需 Xcode 16+、cmake、ninja、xcodegen 及 vcpkg）
+# 1. 安装依赖（需 Xcode 16+、cmake、ninja、xcodegen、autoconf、autoconf-archive、automake、libtool 及 vcpkg）
 ./clients/ios/scripts/build_xcframework.sh
 
 # 2. 生成 Xcode 工程并打开
