@@ -14,4 +14,12 @@
 ./clients/ios/scripts/build_ipa.sh
 ```
 
-只构建真机（arm64）版本，不支持模拟器。CI 的 `ios-build` 任务会把同样的 IPA 上传为 `Krysh-iOS-unsigned`，下载后用自己的证书签名安装。
+只构建真机（arm64）版本，不支持模拟器。
+
+## 安装
+
+把下面的链接填入全能签的「软件源」，用自己的证书签名安装。CI 每次构建成功后自动更新：
+
+```
+https://raw.githubusercontent.com/0xSny/Krysh/ios-source/source.json
+```

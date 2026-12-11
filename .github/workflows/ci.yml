@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main, master ]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   go-server:
     runs-on: ubuntu-latest
@@ -50,6 +54,8 @@ jobs:
           ~/vcpkg/bootstrap-vcpkg.sh -disableMetrics
           VCPKG_ROOT=~/vcpkg ./clients/ios/scripts/build_xcframework.sh
       - name: Build app & package unsigned IPA
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: ./clients/ios/scripts/build_ipa.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -63,3 +69,23 @@ jobs:
             [ -f "$f" ] || continue
             echo "::group::$f"; tail -n 80 "$f"; echo "::endgroup::"
           done
+
+  # Publishes the IPA to the sideloading source. Never runs for pull requests from forks.
+  ios-publish:
+    needs: ios-build
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: ios-publish
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: Krysh-iOS-unsigned
+          path: ipa
+      - run: ./clients/ios/scripts/publish_source.sh ipa/Krysh-unsigned.ipa
+        env:
+          GH_TOKEN: ${{ github.token }}

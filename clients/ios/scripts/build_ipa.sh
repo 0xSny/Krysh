@@ -27,11 +27,18 @@ if ! lipo "${APP}/Krysh" -verify_arch arm64; then
   exit 1
 fi
 
+# CI passes its run number so that every build shows up as an update in the sideloading source.
+PLIST="${APP}/Info.plist"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
+BASE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${PLIST}")"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BASE_VERSION}.${BUILD_NUMBER}" "${PLIST}"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${PLIST}"
+
 rm -rf "${IPA_DIR}"
 mkdir -p "${IPA_DIR}/Payload"
 cp -R "${APP}" "${IPA_DIR}/Payload/"
 (cd "${IPA_DIR}" && zip -qry "${IPA}" Payload)
 rm -rf "${IPA_DIR}/Payload"
 
-plutil -p "${APP}/Info.plist"
+plutil -p "${PLIST}"
 ls -lh "${IPA}"
