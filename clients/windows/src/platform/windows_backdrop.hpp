@@ -15,6 +15,10 @@ public:
 
     /// Native Win32 drag move fallback for frameless windows.
     Q_INVOKABLE void startSystemMove(QWindow* window);
+
+    /// Whether Windows' "Animation effects" accessibility setting is on
+    /// (SPI_GETCLIENTAREAANIMATION). UI motion is turned off when it is not.
+    Q_INVOKABLE bool systemAnimationsEnabled() const;
 };
 
 }  // namespace krysh::win

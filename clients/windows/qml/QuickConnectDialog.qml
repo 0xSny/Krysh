@@ -2,21 +2,15 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Dialog {
+GlassDialog {
     id: root
     required property var vaultController
     required property var sessionManager
-    modal: true
     // Forms must not vanish (with their input) on a stray click outside the card.
     closePolicy: Popup.CloseOnEscape
-    onOpened: hostField.forceActiveFocus()
-    anchors.centerIn: Overlay.overlay
+    onEntering: hostField.forceActiveFocus()
     width: 450
     padding: 24
-
-    Overlay.modal: Rectangle {
-        color: Qt.rgba(0.06, 0.09, 0.14, 0.24)
-    }
 
     property string authMethodValue: "password"
     property string localError: ""

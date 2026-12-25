@@ -10,12 +10,19 @@
 #include <QSettings>
 #include <QUrl>
 #include <QUrlQuery>
+#include <algorithm>
+#include <memory>
 #include <sodium.h>
 
 namespace krysh::win {
 namespace {
 
 constexpr qsizetype kMaxSseBufferBytes = 1024 * 1024;
+// Pull page size requested from the server (it pages by count and by payload size).
+constexpr int kPullPageLimit = 500;
+// Push batches stay well below the server's 16 MiB request body limit.
+constexpr std::size_t kPushBatchMaxRecords = 200;
+constexpr std::size_t kPushBatchMaxBytes = 4U * 1024U * 1024U;
 
 QString normalize_base_url(QString url) {
     url = url.trimmed();
@@ -81,10 +88,25 @@ bool parse_sync_record_json(const QJsonObject& item, sync::SyncRecord& out) {
 CloudSyncController::CloudSyncController(VaultController* vault, QObject* parent)
     : QObject(parent), vault_(vault) {
     loadConfig();
+    if (vault_) {
+        connect(vault_, &VaultController::stateChanged, this, &CloudSyncController::onVaultStateChanged);
+        connect(vault_, &VaultController::vaultDataMutated, this, &CloudSyncController::scheduleAutoSync);
+    }
     sse_reconnect_timer_.setSingleShot(true);
     connect(&sse_reconnect_timer_, &QTimer::timeout, this, [this]() {
         if (loggedIn()) {
             startSseStream();
+        }
+    });
+    auto_sync_debounce_timer_.setSingleShot(true);
+    auto_sync_debounce_timer_.setInterval(800);
+    connect(&auto_sync_debounce_timer_, &QTimer::timeout, this, &CloudSyncController::triggerAutoSyncNow);
+    auto_login_retry_timer_.setSingleShot(true);
+    connect(&auto_login_retry_timer_, &QTimer::timeout, this, &CloudSyncController::triggerAutoSyncNow);
+    periodic_sync_timer_.setInterval(5 * 60 * 1000);
+    connect(&periodic_sync_timer_, &QTimer::timeout, this, [this]() {
+        if (loggedIn() && !syncing_ && !changing_password_ && vault_ && vault_->store()) {
+            syncNow();
         }
     });
 }
@@ -120,22 +142,114 @@ void CloudSyncController::handleUnauthorized() {
     stopSseStream();
     token_.clear();
     syncing_ = false;
-    pending_resync_ = false;
     conflict_retry_count_ = 0;
+
+    QString linkedUrl;
+    QString linkedUser;
+    if (!reauth_attempted_ && vault_ && vault_->store() &&
+        !vault_->store()->sync_auth_hash().empty() && !remote_password_changed_ &&
+        linkedAccount(&linkedUrl, &linkedUser) && !linkedUser.isEmpty() &&
+        is_secure_or_local_url(linkedUrl)) {
+        reauth_attempted_ = true;
+        pending_resync_ = false;
+        last_error_.clear();
+        status_text_ = QStringLiteral("正在重新连接云端...");
+        emit stateChanged();
+        authenticate(false, linkedUrl, linkedUser);
+        return;
+    }
+
+    periodic_sync_timer_.stop();
+    pending_resync_ = false;
     last_error_ = QStringLiteral("云端登录已过期，请重新登录");
     status_text_ = QStringLiteral("登录已过期");
     emit stateChanged();
 }
 
-void CloudSyncController::finishSyncCycle(const QString& summary) {
+void CloudSyncController::finishSyncCycle(const QString& /*summary*/) {
     syncing_ = false;
     conflict_retry_count_ = 0;
-    status_text_ = QStringLiteral("云端已同步");
+    reauth_attempted_ = false;
+    auto_login_backoff_ms_ = 5000;
+    last_error_.clear();
+    status_text_ = QStringLiteral("云端已自动同步");
+    if (loggedIn() && !periodic_sync_timer_.isActive()) {
+        periodic_sync_timer_.start();
+    }
     emit stateChanged();
-    emit syncCompleted(summary);
     if (pending_resync_ && loggedIn() && vault_ && vault_->store()) {
         pending_resync_ = false;
         syncNow();
+    }
+}
+
+void CloudSyncController::onVaultStateChanged() {
+    emit configChanged();
+    if (!vault_ || !vault_->store()) {
+        auto_sync_debounce_timer_.stop();
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.stop();
+        return;
+    }
+    if (cloudLinked() && !loggedIn() && !syncing_ && !changing_password_ &&
+        !remote_password_changed_ && !vault_->store()->sync_auth_hash().empty()) {
+        QString linkedUrl;
+        QString linkedUser;
+        if (linkedAccount(&linkedUrl, &linkedUser) && !linkedUser.isEmpty() &&
+            is_secure_or_local_url(linkedUrl)) {
+            if (server_url_ != normalize_base_url(linkedUrl)) {
+                setServerUrl(linkedUrl);
+            }
+            if (username_ != linkedUser.trimmed()) {
+                setUsername(linkedUser);
+            }
+            authenticate(false, linkedUrl, linkedUser);
+        }
+    }
+}
+
+void CloudSyncController::scheduleAutoSync() {
+    if (!vault_ || !vault_->store() || changing_password_ || remote_password_changed_) {
+        return;
+    }
+    if (!loggedIn() && !cloudLinked()) {
+        return;
+    }
+    if (syncing_) {
+        pending_resync_ = true;
+        return;
+    }
+    auto_sync_debounce_timer_.start();
+}
+
+void CloudSyncController::triggerAutoSyncNow() {
+    if (!vault_ || !vault_->store() || changing_password_ || remote_password_changed_) {
+        return;
+    }
+    if (syncing_) {
+        pending_resync_ = true;
+        return;
+    }
+    if (loggedIn()) {
+        syncNow();
+        return;
+    }
+    QString linkedUrl;
+    QString linkedUser;
+    if (linkedAccount(&linkedUrl, &linkedUser) && !vault_->store()->sync_auth_hash().empty() &&
+        !linkedUser.isEmpty() && is_secure_or_local_url(linkedUrl)) {
+        authenticate(false, linkedUrl, linkedUser);
+    }
+}
+
+void CloudSyncController::scheduleAutoLoginRetry() {
+    auto_login_retry_timer_.start(auto_login_backoff_ms_);
+    if (auto_login_backoff_ms_ < 15000) {
+        auto_login_backoff_ms_ = 15000;
+    } else if (auto_login_backoff_ms_ < 30000) {
+        auto_login_backoff_ms_ = 30000;
+    } else {
+        auto_login_backoff_ms_ = 60000;
     }
 }
 
@@ -182,6 +296,189 @@ void CloudSyncController::login(const QString& serverUrl, const QString& usernam
     authenticate(false, serverUrl, username);
 }
 
+void CloudSyncController::failSync(const QString& status, const QString& error) {
+    syncing_ = false;
+    last_error_ = error;
+    status_text_ = status;
+    emit stateChanged();
+}
+
+bool CloudSyncController::linkedAccount(QString* url, QString* user) const {
+    if (!vault_ || !vault_->store()) return false;
+    QSettings settings(QStringLiteral("Krysh"), QStringLiteral("Krysh"));
+    const QString linkedVault = settings.value(QStringLiteral("sync/linkedVaultId")).toString();
+    if (!linkedVault.isEmpty()) {
+        if (linkedVault != vault_->vaultId()) return false;
+        if (url) *url = settings.value(QStringLiteral("sync/linkedServerUrl")).toString();
+        if (user) *user = settings.value(QStringLiteral("sync/linkedUsername")).toString();
+        return true;
+    }
+    // Installs that synced before the link was recorded: a stored pull cursor proves this
+    // vault has talked to the configured account.
+    auto cursor = vault_->store()->sync_cursor();
+    if (username_.isEmpty() || !cursor || cursor->empty()) return false;
+    if (url) *url = server_url_;
+    if (user) *user = username_;
+    return true;
+}
+
+bool CloudSyncController::cloudLinked() const {
+    return linkedAccount(nullptr, nullptr);
+}
+
+void CloudSyncController::markLinked() {
+    if (!vault_ || !vault_->store()) return;
+    QSettings settings(QStringLiteral("Krysh"), QStringLiteral("Krysh"));
+    settings.setValue(QStringLiteral("sync/linkedVaultId"), vault_->vaultId());
+    settings.setValue(QStringLiteral("sync/linkedServerUrl"), server_url_);
+    settings.setValue(QStringLiteral("sync/linkedUsername"), username_);
+    emit configChanged();
+}
+
+void CloudSyncController::markRemotePasswordChanged() {
+    ++auth_gen_;
+    abortInflightReplies();
+    sse_reconnect_timer_.stop();
+    auto_sync_debounce_timer_.stop();
+    auto_login_retry_timer_.stop();
+    periodic_sync_timer_.stop();
+    stopSseStream();
+    token_.clear();
+    pending_resync_ = false;
+    conflict_retry_count_ = 0;
+    remote_password_changed_ = true;
+    failSync(QStringLiteral("需要更新主密码"),
+             QStringLiteral("主密码已在其他设备修改。请在下方输入新主密码以更新本机，"
+                            "更新前本机不会上传或下载任何数据。"));
+}
+
+void CloudSyncController::probeRemotePasswordChange(std::uint64_t gen) {
+    if (!vault_ || !vault_->store() || username_.isEmpty()) return;
+    QNetworkRequest req(QUrl(server_url_ + QStringLiteral("/v1/auth/prelogin")));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QJsonObject body;
+    body.insert(QStringLiteral("username"), username_);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    trackReply(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen]() {
+        reply->deleteLater();
+        if (gen != auth_gen_ || reply->error() != QNetworkReply::NoError) return;
+        if (!vault_ || !vault_->store()) return;
+        const QByteArray raw = reply->readAll();
+        auto params = crypto::deserialize_prelogin_params(
+            std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())));
+        // Same vault but a different salt: the header was re-keyed under a new password.
+        if (params && params->vault_id == vault_->store()->vault_id() &&
+            params->salt != vault_->store()->header().salt) {
+            markRemotePasswordChanged();
+        }
+    });
+}
+
+void CloudSyncController::passwordLoginFetchHeader(const QString& masterPassword,
+                                                   const QString& expectedVaultId,
+                                                   HeaderHandler onHeader) {
+    const std::uint64_t gen = auth_gen_;
+    QNetworkRequest preReq(QUrl(server_url_ + QStringLiteral("/v1/auth/prelogin")));
+    preReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QJsonObject preBody;
+    preBody.insert(QStringLiteral("username"), username_);
+
+    QNetworkReply* preReply = nam_.post(preReq, QJsonDocument(preBody).toJson(QJsonDocument::Compact));
+    trackReply(preReply);
+    connect(preReply, &QNetworkReply::finished, this,
+            [this, preReply, gen, masterPassword, expectedVaultId, onHeader]() {
+        preReply->deleteLater();
+        if (gen != auth_gen_) return;
+        const QByteArray raw = preReply->readAll();
+        if (preReply->error() != QNetworkReply::NoError) {
+            failSync(QStringLiteral("获取云端参数失败"), extract_reply_error(preReply, raw));
+            return;
+        }
+        auto paramsRes = crypto::deserialize_prelogin_params(
+            std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())));
+        if (!paramsRes) {
+            failSync(QStringLiteral("解析云端参数失败"),
+                     QString::fromStdString(paramsRes.error().message));
+            return;
+        }
+        const QString vaultId = QString::fromStdString(paramsRes->vault_id);
+        if (!expectedVaultId.isEmpty() && vaultId != expectedVaultId) {
+            failSync(QStringLiteral("云端账号不匹配"),
+                     QStringLiteral("该云端账号对应的 Vault 与本机 Vault 不是同一个"));
+            return;
+        }
+
+        QByteArray pwU8 = masterPassword.toUtf8();
+        auto authHashRes = crypto::derive_sync_auth_hash_from_prelogin(
+            std::string_view(pwU8.constData(), static_cast<std::size_t>(pwU8.size())), *paramsRes);
+        if (!pwU8.isEmpty()) {
+            sodium_memzero(pwU8.data(), static_cast<std::size_t>(pwU8.size()));
+            pwU8.clear();
+        }
+        if (!authHashRes) {
+            failSync(QStringLiteral("派生认证密钥失败"),
+                     QString::fromStdString(authHashRes.error().message));
+            return;
+        }
+
+        status_text_ = QStringLiteral("正在验证云端账号...");
+        emit stateChanged();
+
+        QNetworkRequest loginReq(QUrl(server_url_ + QStringLiteral("/v1/auth/login")));
+        loginReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        QJsonObject loginBody;
+        loginBody.insert(QStringLiteral("username"), username_);
+        loginBody.insert(QStringLiteral("auth_hash_hex"), QString::fromStdString(*authHashRes));
+        loginBody.insert(QStringLiteral("device_id"), device_id_);
+
+        QNetworkReply* loginReply =
+            nam_.post(loginReq, QJsonDocument(loginBody).toJson(QJsonDocument::Compact));
+        trackReply(loginReply);
+        connect(loginReply, &QNetworkReply::finished, this,
+                [this, loginReply, gen, vaultId, onHeader]() {
+            loginReply->deleteLater();
+            if (gen != auth_gen_) return;
+            const QByteArray lRaw = loginReply->readAll();
+            if (loginReply->error() != QNetworkReply::NoError) {
+                failSync(QStringLiteral("云端认证失败"), extract_reply_error(loginReply, lRaw));
+                return;
+            }
+            const QString tok =
+                QJsonDocument::fromJson(lRaw).object().value(QStringLiteral("token")).toString();
+            if (tok.isEmpty()) {
+                failSync(QStringLiteral("云端认证失败"), QStringLiteral("服务端未返回有效令牌"));
+                return;
+            }
+
+            status_text_ = QStringLiteral("正在下载云端密钥头...");
+            emit stateChanged();
+
+            QUrl hdrUrl(server_url_ + QStringLiteral("/v1/vault/header"));
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("vault_id"), vaultId);
+            hdrUrl.setQuery(query);
+            QNetworkRequest hdrReq(hdrUrl);
+            hdrReq.setRawHeader("Authorization", "Bearer " + tok.toUtf8());
+
+            QNetworkReply* hdrReply = nam_.get(hdrReq);
+            trackReply(hdrReply);
+            connect(hdrReply, &QNetworkReply::finished, this,
+                    [this, hdrReply, gen, tok, onHeader]() {
+                hdrReply->deleteLater();
+                if (gen != auth_gen_) return;
+                const QByteArray hRaw = hdrReply->readAll();
+                if (hdrReply->error() != QNetworkReply::NoError) {
+                    failSync(QStringLiteral("下载云端密钥头失败"),
+                             extract_reply_error(hdrReply, hRaw));
+                    return;
+                }
+                onHeader(tok, hRaw);
+            });
+        });
+    });
+}
+
 void CloudSyncController::restoreFromCloud(const QString& serverUrl,
                                            const QString& username,
                                            const QString& masterPassword,
@@ -207,151 +504,256 @@ void CloudSyncController::restoreFromCloud(const QString& serverUrl,
         return;
     }
 
-    const std::uint64_t gen = ++auth_gen_;
+    ++auth_gen_;
     abortInflightReplies();
     syncing_ = true;
     status_text_ = QStringLiteral("正在获取云端 KDF 参数...");
     emit stateChanged();
 
-    QNetworkRequest preReq(QUrl(server_url_ + QStringLiteral("/v1/auth/prelogin")));
-    preReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    QJsonObject preBody;
-    preBody.insert(QStringLiteral("username"), username_);
+    passwordLoginFetchHeader(masterPassword, QString(),
+                             [this, masterPassword, rememberWithDpapi](const QString& tok,
+                                                                       const QByteArray& hRaw) {
+        if (!vault_ ||
+            !vault_->restoreFromRemoteHeader(QString::fromUtf8(hRaw), masterPassword,
+                                             rememberWithDpapi)) {
+            failSync(QStringLiteral("解密云端 Vault 失败"),
+                     vault_ ? vault_->lastError() : QStringLiteral("Vault 未就绪"));
+            return;
+        }
+        token_ = tok;
+        remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.start();
+        markLinked();
+        status_text_ = QStringLiteral("已恢复，正在拉取同步数据...");
+        emit stateChanged();
+        pullFromServer(true);
+        startSseStream();
+    });
+}
 
-    QNetworkReply* preReply = nam_.post(preReq, QJsonDocument(preBody).toJson(QJsonDocument::Compact));
-    trackReply(preReply);
-    connect(preReply, &QNetworkReply::finished, this,
-            [this, preReply, gen, masterPassword, rememberWithDpapi]() {
-                preReply->deleteLater();
-                if (gen != auth_gen_) return;
-                const QByteArray raw = preReply->readAll();
-                if (preReply->error() != QNetworkReply::NoError) {
-                    syncing_ = false;
-                    last_error_ = extract_reply_error(preReply, raw);
-                    status_text_ = QStringLiteral("获取云端参数失败");
-                    emit stateChanged();
-                    return;
-                }
+void CloudSyncController::adoptRemotePassword(const QString& serverUrl,
+                                              const QString& username,
+                                              const QString& newPassword) {
+    if (syncing_ || changing_password_) return;
+    setServerUrl(serverUrl);
+    setUsername(username);
+    last_error_.clear();
+    if (!vault_ || !vault_->store()) {
+        last_error_ = QStringLiteral("请先解锁本地 Vault");
+        emit stateChanged();
+        return;
+    }
+    if (!is_secure_or_local_url(server_url_)) {
+        last_error_ = QStringLiteral("安全策略拦截：非本机同步服务端必须使用 https://");
+        emit stateChanged();
+        return;
+    }
+    if (username_.isEmpty() || newPassword.isEmpty()) {
+        last_error_ = QStringLiteral("请填写用户名与新主密码");
+        emit stateChanged();
+        return;
+    }
 
-                auto paramsRes = crypto::deserialize_prelogin_params(
-                    std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())));
-                if (!paramsRes) {
-                    syncing_ = false;
-                    last_error_ = QString::fromStdString(paramsRes.error().message);
-                    status_text_ = QStringLiteral("解析云端参数失败");
-                    emit stateChanged();
-                    return;
-                }
+    ++auth_gen_;
+    abortInflightReplies();
+    syncing_ = true;
+    status_text_ = QStringLiteral("正在用新主密码验证云端账号...");
+    emit stateChanged();
 
-                QByteArray pwU8 = masterPassword.toUtf8();
-                auto authHashRes = crypto::derive_sync_auth_hash_from_prelogin(
-                    std::string_view(pwU8.constData(), static_cast<std::size_t>(pwU8.size())),
-                    *paramsRes);
-                if (!pwU8.isEmpty()) {
-                    sodium_memzero(pwU8.data(), static_cast<std::size_t>(pwU8.size()));
-                    pwU8.clear();
-                }
-                if (!authHashRes) {
-                    syncing_ = false;
-                    last_error_ = QString::fromStdString(authHashRes.error().message);
-                    status_text_ = QStringLiteral("派生认证密钥失败");
-                    emit stateChanged();
-                    return;
-                }
+    passwordLoginFetchHeader(newPassword, vault_->vaultId(),
+                             [this, newPassword](const QString& tok, const QByteArray& hRaw) {
+        if (!vault_ || !vault_->adoptRemoteHeader(QString::fromUtf8(hRaw), newPassword)) {
+            failSync(QStringLiteral("更新本机主密码失败"),
+                     vault_ ? vault_->lastError() : QStringLiteral("Vault 未就绪"));
+            return;
+        }
+        token_ = tok;
+        remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.start();
+        markLinked();
+        status_text_ = QStringLiteral("本机主密码已更新，正在同步...");
+        emit stateChanged();
+        emit passwordChangeFinished(true, QStringLiteral("本机已切换为新主密码，下次解锁请使用新主密码"));
+        uploadHeaderThenSync();
+    });
+}
 
-                const QString vaultId = QString::fromStdString(paramsRes->vault_id);
-                status_text_ = QStringLiteral("正在验证云端账号...");
-                emit stateChanged();
+void CloudSyncController::finishPasswordChange(bool ok, const QString& message) {
+    changing_password_ = false;
+    emit stateChanged();
+    emit passwordChangeFinished(ok, message);
+}
 
-                QNetworkRequest loginReq(QUrl(server_url_ + QStringLiteral("/v1/auth/login")));
-                loginReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-                QJsonObject loginBody;
-                loginBody.insert(QStringLiteral("username"), username_);
-                loginBody.insert(QStringLiteral("auth_hash_hex"),
-                                 QString::fromStdString(*authHashRes));
-                loginBody.insert(QStringLiteral("device_id"), device_id_);
+void CloudSyncController::changeMasterPassword(const QString& currentPassword,
+                                               const QString& newPassword) {
+    if (changing_password_) return;
+    if (!vault_ || !vault_->store()) {
+        emit passwordChangeFinished(false, QStringLiteral("请先解锁本地 Vault"));
+        return;
+    }
+    if (newPassword.size() < 4) {
+        emit passwordChangeFinished(false, QStringLiteral("新主密码至少需要 4 个字符"));
+        return;
+    }
+    if (newPassword == currentPassword) {
+        emit passwordChangeFinished(false, QStringLiteral("新主密码不能与当前主密码相同"));
+        return;
+    }
+    if (syncing_) {
+        emit passwordChangeFinished(false, QStringLiteral("正在同步，请稍后再试"));
+        return;
+    }
+    if (remote_password_changed_) {
+        emit passwordChangeFinished(
+            false, QStringLiteral("主密码已在其他设备修改，请先在云同步窗口用新主密码更新本机"));
+        return;
+    }
+    changing_password_ = true;
+    emit stateChanged();
 
-                QNetworkReply* loginReply =
-                    nam_.post(loginReq, QJsonDocument(loginBody).toJson(QJsonDocument::Compact));
-                trackReply(loginReply);
-                connect(loginReply, &QNetworkReply::finished, this,
-                        [this, loginReply, gen, vaultId, masterPassword, rememberWithDpapi]() {
-                            loginReply->deleteLater();
-                            if (gen != auth_gen_) return;
-                            const QByteArray lRaw = loginReply->readAll();
-                            const QJsonObject lObj = QJsonDocument::fromJson(lRaw).object();
-                            if (loginReply->error() != QNetworkReply::NoError) {
-                                syncing_ = false;
-                                last_error_ = extract_reply_error(loginReply, lRaw);
-                                status_text_ = QStringLiteral("云端认证失败");
-                                emit stateChanged();
-                                return;
-                            }
-                            const QString tok = lObj.value(QStringLiteral("token")).toString();
-                            if (tok.isEmpty()) {
-                                syncing_ = false;
-                                last_error_ = QStringLiteral("服务端未返回有效令牌");
-                                status_text_ = QStringLiteral("云端认证失败");
-                                emit stateChanged();
-                                return;
-                            }
+    QByteArray curU8 = currentPassword.toUtf8();
+    QByteArray newU8 = newPassword.toUtf8();
+    auto prepared = vault_->store()->prepare_master_password_change(
+        std::string_view(curU8.constData(), static_cast<std::size_t>(curU8.size())),
+        std::string_view(newU8.constData(), static_cast<std::size_t>(newU8.size())),
+        crypto::KdfParams::interactive());
+    for (QByteArray* b : {&curU8, &newU8}) {
+        if (!b->isEmpty()) {
+            sodium_memzero(b->data(), static_cast<std::size_t>(b->size()));
+            b->clear();
+        }
+    }
+    if (!prepared) {
+        finishPasswordChange(false, prepared.error().code == ErrorCode::CryptoAuthFailed
+                                        ? QStringLiteral("当前主密码不正确")
+                                        : QString::fromStdString(prepared.error().message));
+        return;
+    }
+    auto change = std::make_shared<storage::VaultStore::PreparedPasswordChange>(std::move(*prepared));
 
-                            status_text_ = QStringLiteral("正在下载云端密钥头...");
-                            emit stateChanged();
+    if (!cloudLinked()) {
+        if (!vault_->commitMasterPasswordChange(*change, newPassword)) {
+            finishPasswordChange(false, vault_->lastError());
+            return;
+        }
+        finishPasswordChange(true, QStringLiteral("主密码已修改"));
+        return;
+    }
 
-                            QUrl hdrUrl(server_url_ + QStringLiteral("/v1/vault/header"));
-                            QUrlQuery query;
-                            query.addQueryItem(QStringLiteral("vault_id"), vaultId);
-                            hdrUrl.setQuery(query);
-                            QNetworkRequest hdrReq(hdrUrl);
-                            hdrReq.setRawHeader("Authorization", "Bearer " + tok.toUtf8());
+    // Linked to a cloud account: the server must accept the new credential first, otherwise
+    // this device (and every other one) would lose access to the account.
+    QString linkedUrl;
+    QString linkedUser;
+    linkedAccount(&linkedUrl, &linkedUser);
+    if (linkedUser.isEmpty() || !is_secure_or_local_url(linkedUrl)) {
+        finishPasswordChange(false, QStringLiteral("关联的同步服务端地址无效，主密码未修改"));
+        return;
+    }
+    const QJsonDocument hdrDoc = QJsonDocument::fromJson(QByteArray::fromStdString(change->header_json));
 
-                            QNetworkReply* hdrReply = nam_.get(hdrReq);
-                            trackReply(hdrReply);
-                            connect(hdrReply, &QNetworkReply::finished, this,
-                                    [this, hdrReply, gen, tok, masterPassword, rememberWithDpapi]() {
-                                        hdrReply->deleteLater();
-                                        if (gen != auth_gen_) return;
-                                        const QByteArray hRaw = hdrReply->readAll();
-                                        if (hdrReply->error() != QNetworkReply::NoError) {
-                                            syncing_ = false;
-                                            last_error_ = extract_reply_error(hdrReply, hRaw);
-                                            status_text_ = QStringLiteral("下载云端密钥头失败");
-                                            emit stateChanged();
-                                            return;
-                                        }
-                                        if (!vault_ ||
-                                            !vault_->restoreFromRemoteHeader(
-                                                QString::fromUtf8(hRaw), masterPassword,
-                                                rememberWithDpapi)) {
-                                            syncing_ = false;
-                                            last_error_ = vault_ ? vault_->lastError()
-                                                                 : QStringLiteral("Vault 未就绪");
-                                            status_text_ = QStringLiteral("解密云端 Vault 失败");
-                                            emit stateChanged();
-                                            return;
-                                        }
-                                        token_ = tok;
-                                        status_text_ = QStringLiteral("已恢复，正在拉取同步数据...");
-                                        emit stateChanged();
-                                        pullFromServer(true);
-                                        startSseStream();
-                                    });
-                        });
-            });
+    ++auth_gen_;
+    abortInflightReplies();
+    sse_reconnect_timer_.stop();
+    stopSseStream();
+    syncing_ = true;
+    last_error_.clear();
+    status_text_ = QStringLiteral("正在更新云端主密码...");
+    emit stateChanged();
+
+    QNetworkRequest req(QUrl(linkedUrl + QStringLiteral("/v1/auth/change-password")));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QJsonObject body;
+    body.insert(QStringLiteral("username"), linkedUser);
+    body.insert(QStringLiteral("old_auth_hash_hex"), QString::fromStdString(change->old_sync_auth_hash));
+    body.insert(QStringLiteral("new_auth_hash_hex"), QString::fromStdString(change->new_sync_auth_hash));
+    body.insert(QStringLiteral("device_id"), device_id_);
+    body.insert(QStringLiteral("vault_id"), QString::fromStdString(change->header.vault_id));
+    body.insert(QStringLiteral("header_json"), hdrDoc.object());
+
+    const std::uint64_t gen = auth_gen_;
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    trackReply(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, change, newPassword]() {
+        reply->deleteLater();
+        const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray raw = reply->readAll();
+        if (gen != auth_gen_) {
+            finishPasswordChange(false, QStringLiteral("操作已被取消。若云端已经更新，请在云同步窗口输入新主密码更新本机"));
+            return;
+        }
+        syncing_ = false;
+        if (httpCode == 401) {
+            status_text_ = QStringLiteral("主密码未修改");
+            finishPasswordChange(false, QStringLiteral("云端拒绝了当前主密码：云端账号的主密码可能已在其他设备修改。本机主密码未改动"));
+            return;
+        }
+        if (httpCode == 409) {
+            status_text_ = QStringLiteral("主密码未修改");
+            finishPasswordChange(false, QStringLiteral("云端凭据刚被其他设备修改，请稍后重试"));
+            return;
+        }
+        const QString tok =
+            QJsonDocument::fromJson(raw).object().value(QStringLiteral("token")).toString();
+        if (reply->error() != QNetworkReply::NoError || tok.isEmpty()) {
+            status_text_ = QStringLiteral("主密码未修改");
+            finishPasswordChange(false, QStringLiteral("无法更新云端，主密码未修改：") +
+                                            extract_reply_error(reply, raw));
+            return;
+        }
+        if (!vault_ || !vault_->store() || !vault_->commitMasterPasswordChange(*change, newPassword)) {
+            // The server already switched: let the user finish locally with the new password.
+            const QString why = vault_ ? vault_->lastError() : QStringLiteral("Vault 未就绪");
+            markRemotePasswordChanged();
+            finishPasswordChange(false, QStringLiteral("云端已更新为新主密码，但本机保存失败（") + why +
+                                            QStringLiteral("）。请在云同步窗口输入新主密码完成本机更新"));
+            return;
+        }
+        token_ = tok;
+        remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.start();
+        markLinked();
+        finishPasswordChange(true, QStringLiteral("主密码已修改，云端凭据已同步更新；其他设备需输入新主密码后才能继续同步"));
+        syncNow();
+    });
 }
 
 void CloudSyncController::logout() {
     ++auth_gen_;
     abortInflightReplies();
     sse_reconnect_timer_.stop();
+    auto_sync_debounce_timer_.stop();
+    auto_login_retry_timer_.stop();
+    periodic_sync_timer_.stop();
     stopSseStream();
     token_.clear();
     syncing_ = false;
     pending_resync_ = false;
     conflict_retry_count_ = 0;
-    status_text_ = QStringLiteral("已退出云端会话");
+    reauth_attempted_ = false;
+    remote_password_changed_ = false;
+    status_text_ = QStringLiteral("已断开云端会话");
     last_error_.clear();
+    emit stateChanged();
+}
+
+void CloudSyncController::disconnectAccount() {
+    logout();
+    QSettings settings(QStringLiteral("Krysh"), QStringLiteral("Krysh"));
+    settings.remove(QStringLiteral("sync/linkedVaultId"));
+    settings.remove(QStringLiteral("sync/linkedServerUrl"));
+    settings.remove(QStringLiteral("sync/linkedUsername"));
+    status_text_ = QStringLiteral("未开启云同步");
+    last_error_.clear();
+    emit configChanged();
     emit stateChanged();
 }
 
@@ -401,16 +803,23 @@ void CloudSyncController::authenticate(bool isRegister, const QString& url, cons
 
     QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     trackReply(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, gen]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, isRegister]() {
         reply->deleteLater();
         if (gen != auth_gen_) return;
+        const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray raw = reply->readAll();
         const QJsonObject obj = QJsonDocument::fromJson(raw).object();
         if (reply->error() != QNetworkReply::NoError) {
-            syncing_ = false;
-            last_error_ = extract_reply_error(reply, raw);
-            status_text_ = QStringLiteral("认证失败");
-            emit stateChanged();
+            failSync(QStringLiteral("认证失败"), extract_reply_error(reply, raw));
+            // A rejected login may mean the master password was changed on another device.
+            if (!isRegister && httpCode == 401) {
+                auto_login_retry_timer_.stop();
+                periodic_sync_timer_.stop();
+                probeRemotePasswordChange(gen);
+            } else if (!isRegister && (httpCode == 0 || httpCode >= 500) &&
+                       cloudLinked() && !remote_password_changed_) {
+                scheduleAutoLoginRetry();
+            }
             return;
         }
         token_ = obj.value(QStringLiteral("token")).toString();
@@ -421,7 +830,15 @@ void CloudSyncController::authenticate(bool isRegister, const QString& url, cons
             emit stateChanged();
             return;
         }
-        status_text_ = QStringLiteral("已登录，正在同步...");
+        remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        if (!periodic_sync_timer_.isActive()) {
+            periodic_sync_timer_.start();
+        }
+        markLinked();
+        status_text_ = QStringLiteral("已连接，正在同步...");
         emit stateChanged();
         uploadHeaderThenSync();
     });
@@ -479,8 +896,13 @@ void CloudSyncController::uploadHeaderThenSync() {
             handleUnauthorized();
             return;
         }
+        if (httpCode == 409) {
+            markRemotePasswordChanged();
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             syncing_ = false;
+            pending_resync_ = false;
             last_error_ = extract_reply_error(reply, raw);
             status_text_ = QStringLiteral("同步头部失败");
             emit stateChanged();
@@ -509,11 +931,12 @@ void CloudSyncController::pullFromServer(bool pushAfter) {
     QJsonObject body;
     body.insert(QStringLiteral("vault_id"), QString::fromStdString(vault_->store()->vault_id()));
     body.insert(QStringLiteral("cursor"), cursor);
+    body.insert(QStringLiteral("limit"), kPullPageLimit);
 
     const std::uint64_t gen = auth_gen_;
     QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     trackReply(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, pushAfter]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, pushAfter, cursor]() {
         reply->deleteLater();
         if (gen != auth_gen_) return;
         const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -524,6 +947,7 @@ void CloudSyncController::pullFromServer(bool pushAfter) {
         }
         if (reply->error() != QNetworkReply::NoError) {
             syncing_ = false;
+            pending_resync_ = false;
             last_error_ = extract_reply_error(reply, raw);
             status_text_ = QStringLiteral("拉取失败");
             emit stateChanged();
@@ -533,6 +957,8 @@ void CloudSyncController::pullFromServer(bool pushAfter) {
         const QJsonObject obj = QJsonDocument::fromJson(raw).object();
         const QString nextCursor = obj.value(QStringLiteral("next_cursor")).toString();
         const QJsonArray arr = obj.value(QStringLiteral("records")).toArray();
+        // Older servers return everything at once and omit has_more.
+        const bool hasMore = obj.value(QStringLiteral("has_more")).toBool(false);
 
         if (!arr.isEmpty() && vault_ && vault_->store()) {
             std::vector<sync::SyncRecord> records;
@@ -581,6 +1007,12 @@ void CloudSyncController::pullFromServer(bool pushAfter) {
         if (!nextCursor.isEmpty()) {
             last_pulled_cursor_ = nextCursor;
         }
+        if (hasMore && !nextCursor.isEmpty() && nextCursor != cursor) {
+            status_text_ = QStringLiteral("正在拉取云端数据...");
+            emit stateChanged();
+            pullFromServer(pushAfter);
+            return;
+        }
         if (pushAfter) {
             pushDirtyToServer();
         } else {
@@ -609,9 +1041,17 @@ void CloudSyncController::pushDirtyToServer() {
     }
 
     std::vector<std::pair<std::string, std::uint64_t>> pushedVersions;
-    pushedVersions.reserve(dirty_res->size());
+    pushedVersions.reserve(std::min(dirty_res->size(), kPushBatchMaxRecords));
     QJsonArray arr;
+    std::size_t batchBytes = 0;
     for (const auto& rec : *dirty_res) {
+        // Base64 grows payloads by 4/3; leave room for the JSON envelope of each record.
+        const std::size_t recBytes = rec.payload.ciphertext.size() * 4 / 3 + 512;
+        if (!pushedVersions.empty() && (pushedVersions.size() >= kPushBatchMaxRecords ||
+                                        batchBytes + recBytes > kPushBatchMaxBytes)) {
+            break;
+        }
+        batchBytes += recBytes;
         pushedVersions.emplace_back(rec.id, rec.version);
         QJsonObject item;
         item.insert(QStringLiteral("id"), QString::fromStdString(rec.id));
@@ -644,11 +1084,12 @@ void CloudSyncController::pushDirtyToServer() {
     body.insert(QStringLiteral("vault_id"), QString::fromStdString(vault_->store()->vault_id()));
     body.insert(QStringLiteral("records"), arr);
 
+    const bool truncated = pushedVersions.size() < dirty_res->size();
     const std::uint64_t gen = auth_gen_;
     QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     trackReply(reply);
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, gen, pushedVersions = std::move(pushedVersions)]() {
+            [this, reply, gen, truncated, pushedVersions = std::move(pushedVersions)]() {
         reply->deleteLater();
         if (gen != auth_gen_) return;
         const int httpCode =
@@ -662,6 +1103,7 @@ void CloudSyncController::pushDirtyToServer() {
         if ((reply->error() != QNetworkReply::NoError && httpCode != 409) ||
             (httpCode != 200 && httpCode != 409)) {
             syncing_ = false;
+            pending_resync_ = false;
             last_error_ = extract_reply_error(reply, raw);
             status_text_ = QStringLiteral("上传失败");
             emit stateChanged();
@@ -722,6 +1164,12 @@ void CloudSyncController::pushDirtyToServer() {
                     }
                 }
             }
+        }
+
+        // More dirty records than fit in one batch: keep going while batches make progress.
+        if (truncated && !accepted.isEmpty()) {
+            pushDirtyToServer();
+            return;
         }
 
         if (!newCursor.isEmpty() && newCursor != last_pulled_cursor_) {

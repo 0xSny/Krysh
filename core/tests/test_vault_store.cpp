@@ -264,3 +264,56 @@ TEST_CASE("VaultStore::open rejects missing vault.db and symmetric entity valida
     })";
     REQUIRE_FALSE(krysh::model::host_from_json(big_port_json).has_value());
 }
+
+TEST_CASE("Two-phase master password change and adopting a remote password change",
+          "[storage]") {
+    TempDirGuard dir_a("krysh_pwchange_a");
+    TempDirGuard dir_b("krysh_pwchange_b");
+    const auto kdf = krysh::crypto::KdfParams::testing();
+
+    auto created = krysh::storage::VaultStore::create(dir_a.path, "OldPass#1", kdf);
+    REQUIRE(created.has_value());
+    auto& a = *created->store;
+    const std::string old_auth = a.sync_auth_hash();
+    auto a_header_json = krysh::crypto::serialize_vault_header(a.header());
+    REQUIRE(a_header_json.has_value());
+
+    // Device B restored from the same cloud header.
+    auto b_res =
+        krysh::storage::VaultStore::create_from_remote_header(dir_b.path, *a_header_json, "OldPass#1");
+    REQUIRE(b_res.has_value());
+    auto& b = **b_res;
+
+    // Wrong current password is rejected.
+    REQUIRE_FALSE(a.prepare_master_password_change("nope", "NewPass#2", kdf).has_value());
+
+    auto prepared = a.prepare_master_password_change("OldPass#1", "NewPass#2", kdf);
+    REQUIRE(prepared.has_value());
+    REQUIRE(prepared->old_sync_auth_hash == old_auth);
+    REQUIRE(prepared->new_sync_auth_hash != old_auth);
+    REQUIRE(prepared->header.salt != a.header().salt);
+    // Preparing writes nothing: the vault still opens with the old password only.
+    REQUIRE(a.sync_auth_hash() == old_auth);
+    REQUIRE(krysh::storage::VaultStore::open(dir_a.path, "OldPass#1").has_value());
+
+    REQUIRE(a.commit_master_password_change(*prepared).has_value());
+    REQUIRE(a.sync_auth_hash() == prepared->new_sync_auth_hash);
+    REQUIRE_FALSE(krysh::storage::VaultStore::open(dir_a.path, "OldPass#1").has_value());
+    REQUIRE(krysh::storage::VaultStore::open(dir_a.path, "NewPass#2").has_value());
+
+    // A prepared change cannot be committed onto a different vault.
+    auto other = krysh::storage::VaultStore::create(
+        std::filesystem::path(dir_b.path) / "other", "Other#1", kdf);
+    REQUIRE(other.has_value());
+    REQUIRE_FALSE(other->store->commit_master_password_change(*prepared).has_value());
+
+    // Device B adopts the new header with the new password.
+    REQUIRE_FALSE(b.adopt_remote_header(prepared->header_json, "OldPass#1").has_value());
+    auto other_header = krysh::crypto::serialize_vault_header(other->store->header());
+    REQUIRE(other_header.has_value());
+    REQUIRE_FALSE(b.adopt_remote_header(*other_header, "Other#1").has_value());
+    REQUIRE(b.adopt_remote_header(prepared->header_json, "NewPass#2").has_value());
+    REQUIRE(b.sync_auth_hash() == prepared->new_sync_auth_hash);
+    REQUIRE(krysh::storage::VaultStore::open(dir_b.path, "NewPass#2").has_value());
+    REQUIRE_FALSE(krysh::storage::VaultStore::open(dir_b.path, "OldPass#1").has_value());
+}

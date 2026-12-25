@@ -16,7 +16,12 @@ Rectangle {
     radius: Theme.radiusSm
     opacity: enabled ? 1.0 : 0.45
 
-    Behavior on color { ColorAnimation { duration: 100 } }
+    Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+    Behavior on border.color { ColorAnimation { duration: Theme.motionFast } }
+
+    // Tactile press: dip slightly while held, spring back on release.
+    scale: mouseArea.pressed ? 0.97 : 1.0
+    Behavior on scale { NumberAnimation { duration: Theme.motionFast; easing.type: Easing.OutQuad } }
 
     color: {
         if (variant === "primary") {

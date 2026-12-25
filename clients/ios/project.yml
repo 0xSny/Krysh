@@ -10,7 +10,6 @@ settings:
     SWIFT_VERSION: "5.10"
     TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_BITCODE: NO
-    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": "x86_64"
     OTHER_LDFLAGS:
       - "-lc++"
       - "-lz"

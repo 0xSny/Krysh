@@ -79,6 +79,40 @@ public:
         std::string_view new_password,
         const crypto::KdfParams& new_params = crypto::KdfParams::moderate());
 
+    /// A master password change computed but not yet applied. Lets a client publish the new
+    /// header/credential to the sync server first and only then commit it locally, so a
+    /// failed upload never leaves the local vault on a password the server does not know.
+    struct PreparedPasswordChange {
+        crypto::VaultHeader header;
+        std::string header_json;
+        std::string old_sync_auth_hash;  ///< Proves the old credential to the server.
+        std::string new_sync_auth_hash;
+
+        PreparedPasswordChange() = default;
+        PreparedPasswordChange(PreparedPasswordChange&&) noexcept = default;
+        PreparedPasswordChange& operator=(PreparedPasswordChange&&) noexcept = default;
+        PreparedPasswordChange(const PreparedPasswordChange&) = delete;
+        PreparedPasswordChange& operator=(const PreparedPasswordChange&) = delete;
+        ~PreparedPasswordChange();
+    };
+
+    /// Verifies `current_password` against this vault and re-wraps the (unchanged) VDK under
+    /// `new_password` with a fresh salt. Nothing is written.
+    [[nodiscard]] Result<PreparedPasswordChange> prepare_master_password_change(
+        std::string_view current_password,
+        std::string_view new_password,
+        const crypto::KdfParams& new_params = crypto::KdfParams::moderate()) const;
+
+    /// Persists a change produced by prepare_master_password_change on this store.
+    [[nodiscard]] Result<void> commit_master_password_change(
+        const PreparedPasswordChange& prepared);
+
+    /// Adopts a vault header whose master password was changed on another device: it must be
+    /// for this vault and `master_password` must unwrap the same VDK this store holds. Updates
+    /// the local header and sync auth hash; entity data is untouched.
+    [[nodiscard]] Result<void> adopt_remote_header(std::string_view header_json,
+                                                   std::string_view master_password);
+
     // Host CRUD
     [[nodiscard]] Result<model::StoredEntity<model::HostEntity>> put_host(
         const model::HostEntity& host,

@@ -38,5 +38,6 @@ MenuItem {
         implicitWidth: 196
         radius: Theme.radiusSm
         color: control.highlighted ? (control.danger ? Theme.dangerSoft : Theme.surfaceHover) : "transparent"
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
     }
 }

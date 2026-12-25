@@ -30,6 +30,9 @@ type Claims struct {
 	Username string `json:"sub"`
 	DeviceID string `json:"dev"`
 	Expires  int64  `json:"exp"`
+	// Epoch is the user's auth epoch at issue time; a credential change bumps the stored
+	// epoch, which invalidates every token issued before it.
+	Epoch uint64 `json:"aep,omitempty"`
 }
 
 func HashAuthKey(clientAuthHex string) (saltHex string, hashHex string, err error) {
@@ -79,11 +82,12 @@ func NewTokenManager(secret string, ttl time.Duration) *TokenManager {
 	return &TokenManager{secret: []byte(secret), ttl: ttl}
 }
 
-func (tm *TokenManager) Issue(username, deviceID string) (string, error) {
+func (tm *TokenManager) Issue(username, deviceID string, epoch uint64) (string, error) {
 	claims := Claims{
 		Username: username,
 		DeviceID: deviceID,
 		Expires:  time.Now().Add(tm.ttl).Unix(),
+		Epoch:    epoch,
 	}
 	raw, err := json.Marshal(claims)
 	if err != nil {

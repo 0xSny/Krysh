@@ -4,14 +4,19 @@
 #include "terminal/terminal_tab.hpp"
 #include "terminal/terminal_theme.hpp"
 
+#include <QElapsedTimer>
 #include <QFont>
+#include <QGlyphRun>
 #include <QImage>
+#include <QRawFont>
 #include <QPointer>
 #include <QQuickPaintedItem>
 #include <QTimer>
 #include <QVariant>
+#include <array>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace krysh::win {
@@ -29,9 +34,15 @@ class TerminalCanvasItem : public QQuickPaintedItem, public terminal::ITerminalR
     Q_PROPERTY(int searchCurrentIndex READ searchCurrentIndex NOTIFY searchChanged)
     Q_PROPERTY(bool searchActive READ searchActive NOTIFY searchChanged)
     Q_PROPERTY(QString hoveredLink READ hoveredLink NOTIFY hoveredLinkChanged)
+    // While true (a UI animation is resizing the pane) the grid and the remote PTY keep their
+    // size and the existing frame is reused; the real resize happens once when it turns false.
+    Q_PROPERTY(bool resizeDeferred READ resizeDeferred WRITE setResizeDeferred NOTIFY resizeDeferredChanged)
 
 public:
     explicit TerminalCanvasItem(QQuickItem* parent = nullptr);
+
+    /// Starts (once) a background warm-up of the system font fallback; call early at startup.
+    static void prewarmFontFallback();
     ~TerminalCanvasItem() override;
 
     [[nodiscard]] QObject* tab() const noexcept { return tab_.data(); }
@@ -77,8 +88,12 @@ public:
 
     [[nodiscard]] QString hoveredLink() const { return hover_link_url_; }
 
+    [[nodiscard]] bool resizeDeferred() const noexcept { return resize_deferred_; }
+    void setResizeDeferred(bool deferred);
+
 signals:
     void hoveredLinkChanged();
+    void resizeDeferredChanged();
     void tabChanged();
     void sessionManagerChanged();
     void paneIndexChanged();
@@ -104,6 +119,8 @@ protected:
     void wheelEvent(QWheelEvent* event) override;
 
 private:
+    friend struct TerminalCanvasBenchAccess;  // bench/terminal_render_bench.cpp
+
     void scheduleFlush();
     void flushDirtyRows();
     void updateMetrics();
@@ -114,8 +131,42 @@ private:
     void revealCurrentMatch();
     void searchStep(int delta);
     void ensureBackbuffer();
-    void renderRowsToBackbuffer(const std::vector<int>& rows);
+    /// Draws the given rows into the backbuffer (rows replace whatever was there).
+    void renderRows(const std::vector<terminal::RenderRow>& rows, int scrollback);
+    /// Shifts the drawn rows up by `lines` (a full-screen scroll), leaving the vacated rows stale.
+    bool scrollBackbuffer(int lines);
     void repaintAllBackbuffer();
+    /// Schedules a repaint of `r` only (QQuickPaintedItem uploads just that region).
+    void requestPaint(const QRectF& r);
+    void requestFullPaint();
+    [[nodiscard]] QRectF rowRect(int row) const;
+    [[nodiscard]] QRectF cursorRect(const terminal::CursorState& cur) const;
+
+    // Glyph lookup: code point -> (raw font, glyph index), including fallback fonts for CJK,
+    // so runs of cells can be drawn with one drawGlyphRun instead of one drawText per cell.
+    struct GlyphRef {
+        int font = -1;  // index into raw_fonts_, -1 = not drawable as a glyph run
+        quint32 glyph = 0;
+    };
+    GlyphRef glyphFor(int variant, char32_t cp);
+    [[nodiscard]] const QFont& fontForVariant(int variant) const;
+
+    // Cell tile cache: a cell's final pixels (theme background + cell background + glyph),
+    // rendered once per distinct look and then copied scanline by scanline. Copying avoids
+    // re-blending glyph coverage on every frame, which dominated full-screen redraws.
+    struct TileKey {
+        std::uint64_t glyph = 0;  // font slot, glyph index, variant, width
+        std::uint64_t colors = 0; // fg rgba, bg rgba
+        bool operator==(const TileKey&) const noexcept = default;
+    };
+    struct TileKeyHash {
+        std::size_t operator()(const TileKey& k) const noexcept {
+            return std::hash<std::uint64_t>{}(k.glyph * 0x9E3779B97F4A7C15ULL ^ k.colors);
+        }
+    };
+    const QImage& tileFor(const GlyphRef& g, int variant, int width, const QColor& fg, const QColor& bg);
+    void blitTile(const QImage& tile, int xDev, int yDev);
+    void invalidateTiles();
     void syncGridSizeToTerminal(bool force = false);
     [[nodiscard]] QPointF cellToPoint(int row, int col) const;
     [[nodiscard]] std::pair<int, int> pointToCell(const QPointF& pt) const;
@@ -144,11 +195,29 @@ private:
     int last_scrollback_size_ = 0;
 
     QImage backbuffer_;
+    qreal dpr_ = 1.0;
     bool full_repaint_pending_ = true;
+    bool resize_deferred_ = false;
     std::atomic<bool> flush_scheduled_{false};
-    std::mutex pending_dirty_mutex_;
-    std::vector<int> pending_dirty_rows_;
     QTimer flush_timer_;
+    QElapsedTimer last_flush_;  // paces flushes to the display refresh under heavy output
+    QRectF paint_dirty_;        // union of regions requested since the last paint()
+    QRectF last_cursor_rect_;   // where paint() last drew the cursor
+
+    std::vector<QRawFont> raw_fonts_;
+    std::array<int, 4> primary_raw_font_{-1, -1, -1, -1};
+    std::unordered_map<std::uint64_t, GlyphRef> glyph_cache_;
+    QList<quint32> run_glyphs_;
+    QList<QPointF> run_positions_;
+    std::vector<std::uint8_t> match_state_;
+    std::vector<std::uint8_t> tiled_;
+    std::unordered_map<TileKey, QImage, TileKeyHash> tiles_;
+    int cell_w_dev_ = 9;
+    int cell_h_dev_ = 20;
+    int pad_x_dev_ = 12;
+    int pad_y_dev_ = 10;
+    std::vector<QColor> row_bg_;
+    std::vector<QColor> row_fg_;
 
     QString preedit_text_;
 

@@ -324,6 +324,9 @@ QVariantMap VaultController::importFromSshDirectory(const QString& dirPath) {
     }
 
     refreshAll();
+    if (hostsAdded + keysAdded + knownAdded > 0) {
+        emit vaultDataMutated();
+    }
 
     if (config.had_include) notes << QStringLiteral("config 中的 Include 未展开导入");
     if (config.had_match) notes << QStringLiteral("Match 块已跳过");

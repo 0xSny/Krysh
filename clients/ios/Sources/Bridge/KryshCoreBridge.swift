@@ -61,15 +61,107 @@ struct ScriptRecord: Identifiable, Codable, Hashable {
     struct DataPayload: Codable, Hashable {
         var schema_version: Int = 1
         var label: String
-        var category: String
-        var language: String
+        var category: String = "General"
+        var interpreter: String = "/bin/bash"
         var content: String
         var description: String?
         var tags: [String]?
+
+        enum CodingKeys: String, CodingKey {
+            case schema_version
+            case label
+            case category
+            case interpreter
+            case language
+            case content
+            case description
+            case tags
+        }
+
+        init(
+            schema_version: Int = 1,
+            label: String,
+            category: String = "General",
+            interpreter: String = "/bin/bash",
+            content: String,
+            description: String? = nil,
+            tags: [String]? = nil
+        ) {
+            self.schema_version = schema_version
+            self.label = label
+            self.category = category
+            self.interpreter = interpreter
+            self.content = content
+            self.description = description
+            self.tags = tags
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.schema_version = try c.decodeIfPresent(Int.self, forKey: .schema_version) ?? 1
+            self.label = try c.decode(String.self, forKey: .label)
+            self.category = try c.decodeIfPresent(String.self, forKey: .category) ?? "General"
+            if let interp = try c.decodeIfPresent(String.self, forKey: .interpreter), !interp.isEmpty {
+                self.interpreter = interp
+            } else if let lang = try c.decodeIfPresent(String.self, forKey: .language), !lang.isEmpty {
+                switch lang.lowercased() {
+                case "bash": self.interpreter = "/bin/bash"
+                case "sh": self.interpreter = "/bin/sh"
+                case "python", "python3": self.interpreter = "/usr/bin/env python3"
+                case "powershell": self.interpreter = "powershell"
+                case "auto": self.interpreter = "auto"
+                default: self.interpreter = lang
+                }
+            } else {
+                self.interpreter = "/bin/bash"
+            }
+            self.content = try c.decode(String.self, forKey: .content)
+            self.description = try c.decodeIfPresent(String.self, forKey: .description)
+            self.tags = try c.decodeIfPresent([String].self, forKey: .tags)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(schema_version, forKey: .schema_version)
+            try c.encode(label, forKey: .label)
+            try c.encode(category, forKey: .category)
+            try c.encode(interpreter, forKey: .interpreter)
+            try c.encode(content, forKey: .content)
+            try c.encodeIfPresent(description, forKey: .description)
+            try c.encodeIfPresent(tags, forKey: .tags)
+        }
     }
     var id: String
     var version: UInt64
     var data: DataPayload
+
+    var normalizedCategory: String {
+        let trimmed = data.category.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "General" : trimmed
+    }
+
+    var interpreterShortLabel: String {
+        switch data.interpreter {
+        case "/bin/sh": return "sh"
+        case "/usr/bin/env python3", "python3": return "Py3"
+        case "powershell": return "PS"
+        case "auto": return "Auto"
+        default: return "Bash"
+        }
+    }
+
+    var previewText: String {
+        if let desc = data.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+            return desc
+        }
+        for line in data.content.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !trimmed.hasPrefix("#!") {
+                return trimmed
+            }
+        }
+        return ""
+    }
 }
 
 struct KnownHostRecord: Identifiable, Codable, Hashable {

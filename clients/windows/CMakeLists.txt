@@ -2,8 +2,9 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControl
 
 qt_standard_project_setup(REQUIRES 6.8)
 
-qt_add_executable(krysh_windows WIN32
-  src/main.cpp
+# Everything except main.cpp lives in a static library so benchmarks can link the real
+# terminal renderer without the QML app.
+qt_add_library(krysh_windows_app STATIC
   src/platform/windows_backdrop.hpp
   src/platform/windows_backdrop.cpp
   src/platform/dpapi_helper.hpp
@@ -30,6 +31,25 @@ qt_add_executable(krysh_windows WIN32
   src/terminal/terminal_canvas_item.cpp
   src/terminal/session_manager.hpp
   src/terminal/session_manager.cpp
+)
+
+target_compile_definitions(krysh_windows_app PUBLIC _WIN32_WINNT=0x0A00)
+target_include_directories(krysh_windows_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(krysh_windows_app
+  PUBLIC
+    krysh::core
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Network
+    Qt6::Qml
+    Qt6::Quick
+    dwmapi
+    crypt32
+    user32
+)
+
+qt_add_executable(krysh_windows WIN32
+  src/main.cpp
   krysh.rc
 )
 
@@ -53,10 +73,12 @@ qt_add_qml_module(krysh_windows
     qml/ScriptRunDialog.qml
     qml/PortForwardEditorDialog.qml
     qml/CloudSyncDialog.qml
+    qml/ChangePasswordDialog.qml
     qml/SettingsDialog.qml
     qml/ShortcutRecorder.qml
     qml/QuickConnectDialog.qml
     qml/HostKeyVerifyDialog.qml
+    qml/GlassDialog.qml
     qml/ConfirmDialog.qml
     qml/SftpPanel.qml
     qml/SftpFilePane.qml
@@ -73,34 +95,28 @@ qt_add_qml_module(krysh_windows
     assets/sftp_empty_art.png
 )
 
-target_compile_definitions(krysh_windows
-  PRIVATE
-    _WIN32_WINNT=0x0A00
-)
-
-target_include_directories(krysh_windows
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-
 target_link_libraries(krysh_windows
   PRIVATE
-    krysh::core
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Network
-    Qt6::Qml
-    Qt6::Quick
+    krysh_windows_app
     Qt6::QuickControls2
     Qt6::QuickDialogs2
     Qt6::QuickLayouts
-    dwmapi
-    crypt32
-    user32
 )
 
+option(KRYSH_BUILD_BENCHMARKS "Build Windows client performance benchmarks" ON)
+if(KRYSH_BUILD_BENCHMARKS)
+  qt_add_executable(krysh_terminal_bench bench/terminal_render_bench.cpp)
+  target_link_libraries(krysh_terminal_bench PRIVATE krysh_windows_app)
+  target_compile_definitions(krysh_terminal_bench PRIVATE _CRT_SECURE_NO_WARNINGS)
+  qt_add_executable(krysh_ui_ops_bench bench/ui_ops_bench.cpp)
+  target_link_libraries(krysh_ui_ops_bench PRIVATE krysh_windows_app)
+endif()
+
 if(MSVC)
-  target_compile_options(krysh_windows PRIVATE
-    /utf-8 /W4 /permissive- /Zc:__cplusplus
-  )
+  foreach(t krysh_windows_app krysh_windows)
+    target_compile_options(${t} PRIVATE /utf-8 /W4 /permissive- /Zc:__cplusplus)
+  endforeach()
+  if(TARGET krysh_terminal_bench)
+    target_compile_options(krysh_terminal_bench PRIVATE /utf-8 /W4 /permissive- /Zc:__cplusplus)
+  endif()
 endif()

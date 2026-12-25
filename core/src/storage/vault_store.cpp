@@ -561,6 +561,92 @@ Result<void> VaultStore::change_master_password(std::string_view new_password,
     return {};
 }
 
+VaultStore::PreparedPasswordChange::~PreparedPasswordChange() {
+    for (std::string* s : {&old_sync_auth_hash, &new_sync_auth_hash}) {
+        if (!s->empty()) {
+            sodium_memzero(s->data(), s->size());
+            s->clear();
+        }
+    }
+}
+
+Result<VaultStore::PreparedPasswordChange> VaultStore::prepare_master_password_change(
+    std::string_view current_password,
+    std::string_view new_password,
+    const crypto::KdfParams& new_params) const {
+    auto current = crypto::unlock_with_password_ext(header_, current_password);
+    if (!current || !constant_time_equals(current->vdk.span(), vdk_.span())) {
+        return std::unexpected(
+            Error::make(ErrorCode::CryptoAuthFailed, "Current master password is incorrect"));
+    }
+    auto changed = crypto::change_master_password_ext(header_, vdk_.span(), new_password, new_params);
+    if (!changed) {
+        return std::unexpected(changed.error());
+    }
+    auto serialized = crypto::serialize_vault_header(changed->header);
+    if (!serialized) {
+        return std::unexpected(serialized.error());
+    }
+    PreparedPasswordChange out;
+    out.header = std::move(changed->header);
+    out.header_json = std::move(*serialized);
+    out.old_sync_auth_hash = std::move(current->sync_auth_hash);
+    out.new_sync_auth_hash = std::move(changed->sync_auth_hash);
+    return out;
+}
+
+Result<void> VaultStore::commit_master_password_change(const PreparedPasswordChange& prepared) {
+    if (prepared.header.vault_id != header_.vault_id ||
+        prepared.header.key_version != header_.key_version || prepared.header_json.empty() ||
+        prepared.new_sync_auth_hash.empty()) {
+        return std::unexpected(Error::make(ErrorCode::InvalidArgument,
+                                           "Prepared password change does not match this vault"));
+    }
+    if (auto write_res = write_file_atomic(vault_dir_ / kHeaderFileName, prepared.header_json);
+        !write_res) {
+        return std::unexpected(write_res.error());
+    }
+    header_ = prepared.header;
+    if (!sync_auth_hash_.empty()) {
+        sodium_memzero(sync_auth_hash_.data(), sync_auth_hash_.size());
+    }
+    sync_auth_hash_ = prepared.new_sync_auth_hash;
+    return {};
+}
+
+Result<void> VaultStore::adopt_remote_header(std::string_view header_json,
+                                             std::string_view master_password) {
+    auto remote = crypto::deserialize_vault_header(header_json);
+    if (!remote) {
+        return std::unexpected(remote.error());
+    }
+    if (remote->vault_id != header_.vault_id) {
+        return std::unexpected(
+            Error::make(ErrorCode::InvalidArgument, "Remote header belongs to a different vault"));
+    }
+    auto unlocked = crypto::unlock_with_password_ext(*remote, master_password);
+    if (!unlocked) {
+        return std::unexpected(unlocked.error());
+    }
+    if (!constant_time_equals(unlocked->vdk.span(), vdk_.span())) {
+        return std::unexpected(Error::make(ErrorCode::CryptoAuthFailed,
+                                           "Remote header does not unwrap this vault's key"));
+    }
+    auto serialized = crypto::serialize_vault_header(*remote);
+    if (!serialized) {
+        return std::unexpected(serialized.error());
+    }
+    if (auto write_res = write_file_atomic(vault_dir_ / kHeaderFileName, *serialized); !write_res) {
+        return std::unexpected(write_res.error());
+    }
+    header_ = std::move(*remote);
+    if (!sync_auth_hash_.empty()) {
+        sodium_memzero(sync_auth_hash_.data(), sync_auth_hash_.size());
+    }
+    sync_auth_hash_ = std::move(unlocked->sync_auth_hash);
+    return {};
+}
+
 Result<model::SyncMeta> VaultStore::put_serialized_entity(
     model::EntityType type,
     std::uint32_t schema_version,

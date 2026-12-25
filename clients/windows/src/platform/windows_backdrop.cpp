@@ -52,4 +52,14 @@ void WindowsBackdrop::startSystemMove(QWindow* window) {
     }
 }
 
+bool WindowsBackdrop::systemAnimationsEnabled() const {
+#ifdef _WIN32
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) {
+        return enabled != FALSE;
+    }
+#endif
+    return true;
+}
+
 }  // namespace krysh::win

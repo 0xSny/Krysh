@@ -17,15 +17,21 @@ struct MainTabView: View {
                 .tabItem { Label("终端", systemImage: "terminal") }
                 .tag(1)
 
+            ScriptsView(appState: appState) {
+                selectedTab = 1
+            }
+            .tabItem { Label("脚本", systemImage: "scroll") }
+            .tag(2)
+
             KeychainSnippetsView(appState: appState) {
                 selectedTab = 1
             }
             .tabItem { Label("密钥与片段", systemImage: "key") }
-            .tag(2)
+            .tag(3)
 
             SyncSettingsView(appState: appState)
-                .tabItem { Label("同步", systemImage: "arrow.triangle.2.circlepath") }
-                .tag(3)
+                .tabItem { Label("设置", systemImage: "gearshape") }
+                .tag(4)
         }
         .sheet(item: $appState.pendingChallenge, onDismiss: {
             appState.resolveChallengeIfCurrent(id: presentedChallengeId, accept: false)

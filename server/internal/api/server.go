@@ -190,9 +190,10 @@ type Server struct {
 	trustedProxies []netip.Prefix
 	mux            *http.ServeMux
 	rateLimiter    *authRateLimiter
+	now            func() time.Time
 
 	sseMu        sync.Mutex
-	sseSubs      map[string]map[chan string]struct{}
+	sseSubs      map[string]map[*sseSub]struct{}
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
@@ -205,7 +206,8 @@ func NewServer(st *store.FileStore, tm *auth.TokenManager, cfg Config) *Server {
 		trustedProxies: parseTrustedProxies(cfg.TrustedProxies),
 		mux:            http.NewServeMux(),
 		rateLimiter:    newAuthRateLimiter(),
-		sseSubs:        make(map[string]map[chan string]struct{}),
+		now:            time.Now,
+		sseSubs:        make(map[string]map[*sseSub]struct{}),
 		shutdownCh:     make(chan struct{}),
 	}
 	s.routes()
@@ -232,6 +234,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/auth/prelogin", s.handlePrelogin)
 	s.mux.HandleFunc("POST /v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /v1/auth/change-password", s.handleChangePassword)
 	s.mux.HandleFunc("GET /v1/vault/header", s.withAuth(s.handleGetHeader))
 	s.mux.HandleFunc("PUT /v1/vault/header", s.withAuth(s.handlePutHeader))
 	s.mux.HandleFunc("POST /v1/sync/pull", s.withAuth(s.handlePull))
@@ -280,6 +283,11 @@ func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request, *auth.Cl
 		token := strings.TrimPrefix(hdr, "Bearer ")
 		claims, err := s.tokens.Verify(token)
 		if err != nil {
+			writeError(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
+		// Tokens issued before the user's last credential change are revoked.
+		if u, err := s.store.GetUser(claims.Username); err != nil || u.AuthEpoch != claims.Epoch {
 			writeError(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
@@ -359,16 +367,32 @@ func validateHeaderJSON(vaultID string, raw json.RawMessage) error {
 	return nil
 }
 
+const (
+	// Fake prelogin identities look like UUIDv7 vaults. "Legacy" fakes sit in
+	// [2024-01-01, 2026-01-01); "grown" fakes appear at a deterministic, uniformly random
+	// moment within fakeGrowSpanMs after that and only once that moment has passed.
+	fakeLegacyMinMs  uint64 = 1704067200000 // 2024-01-01T00:00:00Z
+	fakeLegacySpanMs uint64 = 63158400000   // 731 days
+	fakeGrowMinMs    uint64 = fakeLegacyMinMs + fakeLegacySpanMs
+	fakeGrowSpanMs   uint64 = 2922 * 24 * 3600 * 1000 // 8 years of 365.25 days
+)
+
+// fakePreloginResponse returns a deterministic decoy so prelogin does not reveal whether a
+// username exists. A single fixed timestamp window would make every vault created after the
+// window distinguishable as real with one query, so each username's decoy also "registers"
+// at a pseudo-random time in [2026, 2034): before that moment the legacy decoy is served,
+// afterwards a fresh vault_id/salt with that timestamp. A decoy therefore never claims a
+// future creation time and changes at most once, which looks the same as a real sign-up.
 func (s *Server) fakePreloginResponse(username string) preloginResponse {
 	digest := s.tokens.DeriveSubkey("krysh:prelogin-fake:v1", username)
+	tsMs := fakeLegacyMinMs + (binary.BigEndian.Uint64(digest[0:8])>>16)%fakeLegacySpanMs
+	grown := s.tokens.DeriveSubkey("krysh:prelogin-fake:v2", username)
+	grownTsMs := fakeGrowMinMs + (binary.BigEndian.Uint64(grown[0:8])>>16)%fakeGrowSpanMs
+	if nowMs := s.now().UnixMilli(); nowMs > 0 && grownTsMs <= uint64(nowMs) {
+		digest, tsMs = grown, grownTsMs
+	}
 	var u [16]byte
 	copy(u[:], digest[:16])
-	// Deterministic 48-bit Unix millisecond timestamp in [2024-01-01, 2026-01-01) so UUIDv7
-	// prefix matches real vaults (0x01...) and does not leak non-existence.
-	const minMs uint64 = 1704067200000
-	const spanMs uint64 = 63158400000
-	rand48 := binary.BigEndian.Uint64(digest[0:8]) >> 16
-	tsMs := minMs + (rand48 % spanMs)
 	var tsBuf [8]byte
 	binary.BigEndian.PutUint64(tsBuf[:], tsMs)
 	copy(u[0:6], tsBuf[2:8])
@@ -465,7 +489,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tok, err := s.tokens.Issue(req.Username, req.DeviceID)
+	tok, err := s.tokens.Issue(req.Username, req.DeviceID, 0)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "token issue failed")
 		return
@@ -502,7 +526,85 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
-	tok, err := s.tokens.Issue(u.Username, req.DeviceID)
+	tok, err := s.tokens.Issue(u.Username, req.DeviceID, u.AuthEpoch)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "token issue failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"token":    tok,
+		"username": u.Username,
+	})
+}
+
+type changePasswordRequest struct {
+	Username       string          `json:"username"`
+	OldAuthHashHex string          `json:"old_auth_hash_hex"`
+	NewAuthHashHex string          `json:"new_auth_hash_hex"`
+	DeviceID       string          `json:"device_id"`
+	VaultID        string          `json:"vault_id"`
+	HeaderJSON     json.RawMessage `json:"header_json"`
+}
+
+// handleChangePassword replaces the login credential and the vault header (re-wrapped under
+// the new master password) in one step. It authenticates with the old credential rather than
+// a bearer token, so a stolen token cannot take over the account, and it bumps the auth epoch
+// so every existing session (including other devices still on the old password) must log in
+// again. The response carries a fresh token for the calling device.
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAuthIPRateLimit(w, r, "change-password") {
+		return
+	}
+	var req changePasswordRequest
+	if !decodeJSONLimit(w, r, &req, maxAuthBodyBytes) {
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	if len(req.Username) < 2 || len(req.Username) > 128 {
+		writeError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+	if !s.checkAuthUserRateLimit(w, r, "change-password", req.Username) {
+		return
+	}
+	if len(req.NewAuthHashHex) < 32 || req.VaultID == "" ||
+		validateHeaderJSON(req.VaultID, req.HeaderJSON) != nil {
+		writeError(w, http.StatusBadRequest, "new_auth_hash_hex, vault_id and header_json required")
+		return
+	}
+	u, err := s.store.GetUser(req.Username)
+	if err != nil {
+		auth.DummyVerifyAuthKey(req.OldAuthHashHex)
+		writeError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+	if !auth.VerifyAuthKey(req.OldAuthHashHex, u.PasswordSalt, u.PasswordHash) {
+		writeError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+	saltHex, hashHex, err := auth.HashAuthKey(req.NewAuthHashHex)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to hash credentials")
+		return
+	}
+	epoch, err := s.store.ChangeUserAuth(u.Username, u.PasswordHash, saltHex, hashHex,
+		req.VaultID, req.HeaderJSON)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			writeError(w, http.StatusConflict, "credential changed concurrently, retry")
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusForbidden, "vault access denied")
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid change-password request")
+		default:
+			log.Printf("change password store error: %v", err)
+			writeError(w, http.StatusInternalServerError, "internal storage error")
+		}
+		return
+	}
+	s.disconnectUserStreams(u.Username)
+	tok, err := s.tokens.Issue(u.Username, req.DeviceID, epoch)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "token issue failed")
 		return
@@ -536,6 +638,12 @@ func (s *Server) handlePutHeader(w http.ResponseWriter, r *http.Request, claims 
 			writeError(w, http.StatusBadRequest, "invalid header payload")
 			return
 		}
+		if errors.Is(err, store.ErrConflict) {
+			// The stored header wraps the vault key under a different master password: this
+			// device is behind a password change made elsewhere and must not revert it.
+			writeError(w, http.StatusConflict, "vault master password was changed on another device")
+			return
+		}
 		log.Printf("put header store error: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal storage error")
 		return
@@ -563,6 +671,9 @@ func (s *Server) handleGetHeader(w http.ResponseWriter, r *http.Request, claims 
 type pullRequest struct {
 	VaultID string `json:"vault_id"`
 	Cursor  string `json:"cursor"`
+	// Limit is the page size; 0 means store.DefaultPullLimit. Clients repeat the pull while
+	// the response has has_more set.
+	Limit int `json:"limit,omitempty"`
 }
 
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
@@ -570,7 +681,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request, claims *auth
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := s.store.PullRecords(claims.Username, req.VaultID, req.Cursor)
+	res, err := s.store.PullRecords(claims.Username, req.VaultID, req.Cursor, req.Limit)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusForbidden, "vault access denied")
@@ -621,16 +732,41 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request, claims *auth
 	writeJSON(w, status, res)
 }
 
+type sseSub struct {
+	username string
+	ch       chan string
+	revoked  chan struct{}
+	once     sync.Once
+}
+
+func (sub *sseSub) revoke() {
+	sub.once.Do(func() { close(sub.revoked) })
+}
+
 func (s *Server) notifyVault(vaultID, cursor string) {
 	s.sseMu.Lock()
 	subs := s.sseSubs[vaultID]
-	for ch := range subs {
+	for sub := range subs {
 		select {
-		case ch <- cursor:
+		case sub.ch <- cursor:
 		default:
 		}
 	}
 	s.sseMu.Unlock()
+}
+
+// disconnectUserStreams ends every open event stream of the user; used after a credential
+// change so sessions authenticated with a revoked token stop receiving events.
+func (s *Server) disconnectUserStreams(username string) {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	for _, subs := range s.sseSubs {
+		for sub := range subs {
+			if sub.username == username {
+				sub.revoke()
+			}
+		}
+	}
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
@@ -649,23 +785,27 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, claims *au
 		return
 	}
 
-	ch := make(chan string, 16)
+	sub := &sseSub{
+		username: claims.Username,
+		ch:       make(chan string, 16),
+		revoked:  make(chan struct{}),
+	}
 	s.sseMu.Lock()
 	if s.sseSubs[vaultID] == nil {
-		s.sseSubs[vaultID] = make(map[chan string]struct{})
+		s.sseSubs[vaultID] = make(map[*sseSub]struct{})
 	}
 	if len(s.sseSubs[vaultID]) >= maxSSESubsPerVault {
 		s.sseMu.Unlock()
 		writeError(w, http.StatusTooManyRequests, "too many concurrent event streams")
 		return
 	}
-	s.sseSubs[vaultID][ch] = struct{}{}
+	s.sseSubs[vaultID][sub] = struct{}{}
 	s.sseMu.Unlock()
 
 	defer func() {
 		s.sseMu.Lock()
 		if m := s.sseSubs[vaultID]; m != nil {
-			delete(m, ch)
+			delete(m, sub)
 			if len(m) == 0 {
 				delete(s.sseSubs, vaultID)
 			}
@@ -700,7 +840,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, claims *au
 			return
 		case <-r.Context().Done():
 			return
-		case cursor := <-ch:
+		case <-sub.revoked:
+			return
+		case cursor := <-sub.ch:
 			if !writeSSE(fmt.Sprintf("event: sync\ndata: {\"cursor\":%q}\n\n", cursor)) {
 				return
 			}

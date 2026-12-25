@@ -19,6 +19,8 @@ ApplicationWindow {
     property string workspaceMode: "terminal" // "terminal" | "sftp" | "tunnel"
     property string searchQuery: ""
     property bool sidebarVisible: true
+    // True while the list panel slides; terminals hold their PTY size until it settles.
+    readonly property bool sidebarAnimating: sidebarSlideAnim.running
 
     readonly property var appVault: vaultController
     readonly property var appSession: sessionManager
@@ -212,7 +214,10 @@ ApplicationWindow {
 
     Component.onCompleted: {
         windowsBackdrop.applyToWindow(mainWindow, false)
+        Theme.motionEnabled = windowsBackdrop.systemAnimationsEnabled()
     }
+    // Re-read Windows' "Animation effects" switch whenever the user comes back to the window.
+    onActiveChanged: if (active) Theme.motionEnabled = windowsBackdrop.systemAnimationsEnabled()
 
     readonly property bool workspaceReady: vaultController.unlocked && vaultController.pendingRecoveryKey === ""
     readonly property bool splitActive: sessionManager.splitMode !== "none"
@@ -400,7 +405,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequences: keybindings.bindings["terminal.findNext"]
-        enabled: mainWindow.workspaceReady && findBar.visible
+        enabled: mainWindow.workspaceReady && findBar.shown
         onActivated: findBar.target.searchPrevious()
     }
     Shortcut {
@@ -556,16 +561,8 @@ ApplicationWindow {
         }
     }
 
-    Menu {
+    GlassMenu {
         id: localShellMenu
-        padding: 4
-        background: Rectangle {
-            implicitWidth: 196
-            radius: Theme.radiusMd
-            color: "#FFFFFF"
-            border.width: 1
-            border.color: Theme.borderGlass
-        }
         delegate: MenuItem {
             id: shellMenuItem
             implicitHeight: 32
@@ -582,6 +579,7 @@ ApplicationWindow {
             background: Rectangle {
                 radius: Theme.radiusSm
                 color: shellMenuItem.highlighted ? Theme.surfaceHover : "transparent"
+                Behavior on color { ColorAnimation { duration: Theme.motionFast } }
             }
         }
         MenuItem { text: "PowerShell (本地 ConPTY)    " + mainWindow.keyHint("tab.newLocal"); onTriggered: mainWindow.openLocalShell("powershell") }
@@ -774,11 +772,56 @@ ApplicationWindow {
                         }
                     }
 
+                    // Active-tab highlight, shared by all tabs so it can glide between them. The tab
+                    // model is rebuilt on every title / status change, so it is positioned from the
+                    // Row's settled layout rather than from delegates as they are created.
+                    Rectangle {
+                        id: tabPill
+                        property bool placed: false
+                        property bool awaitingLayout: false
+                        visible: tabRepeater.count > 0
+                        opacity: workspaceMode === "terminal" && sessionManager.activeTabIndex >= 0 ? 1.0 : 0.0
+                        y: tabRow.y + tabRow.topPadding
+                        height: 30
+                        radius: Theme.radiusSm
+                        color: Theme.surfaceGlassStrong
+                        border.width: 1
+                        border.color: Theme.borderGlass
+
+                        Behavior on x {
+                            enabled: tabPill.placed
+                            NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeMove }
+                        }
+                        Behavior on width {
+                            enabled: tabPill.placed
+                            NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeMove }
+                        }
+                        Behavior on opacity { NumberAnimation { duration: Theme.motionFast } }
+
+                        function sync() {
+                            awaitingLayout = false
+                            const item = tabRepeater.itemAt(sessionManager.activeTabIndex)
+                            if (!item) return
+                            x = tabRow.x + item.x
+                            width = item.width
+                            if (!placed) Qt.callLater(function() { tabPill.placed = true })
+                        }
+
+                        Connections {
+                            target: sessionManager
+                            // Delegates are recreated: wait for the Row to lay them out.
+                            function onTabsChanged() { tabPill.awaitingLayout = true; tabPillFallback.restart() }
+                            function onActiveTabChanged() { if (!tabPill.awaitingLayout) Qt.callLater(tabPill.sync) }
+                        }
+                        Timer { id: tabPillFallback; interval: 60; onTriggered: if (tabPill.awaitingLayout) tabPill.sync() }
+                    }
+
                     Row {
                         id: tabRow
                         height: 44
                         spacing: 4
                         topPadding: 7
+                        onPositioningComplete: tabPill.sync()
 
                         Repeater {
                             id: tabRepeater
@@ -789,9 +832,9 @@ ApplicationWindow {
                                 width: Math.min(190, Math.max(116, tabTitleText.implicitWidth + 50))
                                 height: 30
                                 radius: Theme.radiusSm
-                                color: isActive ? Theme.surfaceGlassStrong : Qt.rgba(1.0, 1.0, 1.0, 0.35)
-                                border.width: 1
-                                border.color: isActive ? Theme.borderGlass : "transparent"
+                                // The active background is tabPill, gliding underneath.
+                                color: isActive ? "transparent" : Qt.rgba(1.0, 1.0, 1.0, 0.35)
+                                Behavior on color { ColorAnimation { duration: Theme.motionNormal } }
 
                                 RowLayout {
                                     anchors.fill: parent
@@ -965,12 +1008,20 @@ ApplicationWindow {
         }
 
         // Main body: Locked (or showing newly-created Recovery Key) vs Unlocked
+        // Lock <-> unlock: the unlock screen fades out while growing slightly, as if stepping
+        // through it, and the workspace fades in settling from a hair smaller (and back on lock).
         VaultUnlockView {
+            id: unlockView
             anchors.top: titleBar.bottom
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            visible: !vaultController.unlocked || vaultController.pendingRecoveryKey !== ""
+            readonly property bool shown: !vaultController.unlocked || vaultController.pendingRecoveryKey !== ""
+            visible: shown || opacity > 0
+            opacity: shown ? 1.0 : 0.0
+            scale: shown ? 1.0 : 1.03
+            Behavior on opacity { NumberAnimation { duration: Theme.motionSlow; easing.type: Theme.easeEnter } }
+            Behavior on scale { NumberAnimation { duration: Theme.motionSlow; easing.type: Theme.easeEnter } }
             vaultController: mainWindow.appVault
             cloudSyncController: mainWindow.appCloudSync
         }
@@ -981,8 +1032,13 @@ ApplicationWindow {
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             anchors.margins: 10
-            spacing: 10
-            visible: vaultController.unlocked && vaultController.pendingRecoveryKey === ""
+            spacing: 0  // gaps are explicit so the sliding list panel can take its own with it
+            readonly property bool shown: vaultController.unlocked && vaultController.pendingRecoveryKey === ""
+            visible: shown || opacity > 0
+            opacity: shown ? 1.0 : 0.0
+            scale: shown ? 1.0 : 0.985
+            Behavior on opacity { NumberAnimation { duration: Theme.motionSlow; easing.type: Theme.easeEnter } }
+            Behavior on scale { NumberAnimation { duration: Theme.motionSlow; easing.type: Theme.easeEnter } }
 
             // Left vertical navigation rail
             GlassCard {
@@ -990,7 +1046,48 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 fillColor: Theme.surfaceGlass
 
+                // One shared selection highlight that glides to the active section instead of each
+                // button switching its own background on and off. Sits below the buttons.
+                Rectangle {
+                    id: navIndicator
+                    property Item target: null
+                    // Glide only for a selection change; layout settling (e.g. the rail first
+                    // appearing after unlock) moves it instantly.
+                    property bool gliding: false
+                    visible: target !== null
+                    x: target ? navColumn.x + target.x : 0
+                    y: target ? navColumn.y + target.y : 0
+                    width: target ? target.width : 0
+                    height: target ? target.height : 0
+                    radius: Theme.radiusMd
+                    color: Theme.surfaceGlassStrong
+                    border.width: 1
+                    border.color: Theme.borderGlass
+
+                    function select(item) {
+                        if (target === item) return
+                        if (target !== null) { gliding = true; navGlideEnd.restart() }
+                        target = item
+                    }
+                    Timer { id: navGlideEnd; interval: Theme.motionSlow + 60; onTriggered: navIndicator.gliding = false }
+                    Behavior on y {
+                        enabled: navIndicator.gliding
+                        NumberAnimation { duration: Theme.motionSlow; easing.type: Theme.easeMove }
+                    }
+
+                    Rectangle {
+                        width: 3
+                        height: 22
+                        radius: 2
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Theme.accent
+                    }
+                }
+
                 ColumnLayout {
+                    id: navColumn
                     anchors.fill: parent
                     anchors.topMargin: 10
                     anchors.bottomMargin: 10
@@ -1007,27 +1104,18 @@ ApplicationWindow {
                             { id: "known_hosts", label: "指纹", glyph: "\uEA18" }
                         ]
                         delegate: Rectangle {
+                            id: navButton
                             required property var modelData
                             readonly property bool isActive: sidebarSection === modelData.id
                             Layout.fillWidth: true
                             height: 50
                             radius: Theme.radiusMd
-                            color: isActive
-                                   ? Theme.surfaceGlassStrong
-                                   : (navHover.containsMouse ? Theme.surfaceHover : "transparent")
-                            border.width: isActive ? 1 : 0
-                            border.color: Theme.borderGlass
+                            // The active background is drawn by navIndicator; only hover tints here.
+                            color: (!isActive && navHover.containsMouse) ? Theme.surfaceHover : "transparent"
+                            Behavior on color { ColorAnimation { duration: Theme.motionFast } }
 
-                            Rectangle {
-                                visible: isActive
-                                width: 3
-                                height: 22
-                                radius: 2
-                                anchors.left: parent.left
-                                anchors.leftMargin: 2
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: Theme.accent
-                            }
+                            onIsActiveChanged: if (isActive) navIndicator.select(navButton)
+                            Component.onCompleted: if (isActive) navIndicator.select(navButton)
 
                             ColumnLayout {
                                 anchors.centerIn: parent
@@ -1038,6 +1126,7 @@ ApplicationWindow {
                                     font.family: "Segoe MDL2 Assets"
                                     font.pixelSize: 16
                                     color: isActive ? Theme.accent : Theme.textSecondary
+                                    Behavior on color { ColorAnimation { duration: Theme.motionNormal } }
                                 }
                                 Text {
                                     Layout.alignment: Qt.AlignHCenter
@@ -1046,6 +1135,7 @@ ApplicationWindow {
                                     font.pixelSize: 11
                                     font.weight: isActive ? Font.DemiBold : Font.Normal
                                     color: isActive ? Theme.textPrimary : Theme.textSecondary
+                                    Behavior on color { ColorAnimation { duration: Theme.motionNormal } }
                                 }
                             }
 
@@ -1078,6 +1168,7 @@ ApplicationWindow {
                         height: 50
                         radius: Theme.radiusMd
                         color: settingsHover.containsMouse ? Theme.surfaceHover : "transparent"
+                        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
 
                         Rectangle {
                             visible: cloudSyncController.loggedIn
@@ -1124,305 +1215,335 @@ ApplicationWindow {
                 }
             }
 
-            // Left calm list panel
-            GlassCard {
-                visible: sidebarVisible
-                Layout.preferredWidth: 280
+            // Left calm list panel. It lives in a clipping slot whose width animates, so the panel
+            // slides in / out from under the rail. The slot also owns the gap before it (the row has
+            // no spacing), so nothing jumps when it reaches zero width.
+            Item {
+                id: sidebarSlot
+                property real progress: sidebarVisible ? 1.0 : 0.0
+                Behavior on progress {
+                    NumberAnimation { id: sidebarSlideAnim; duration: Theme.motionSlow; easing.type: Theme.easeMove }
+                }
+                // Visible as soon as it starts opening, so focusing the search box works at once.
+                visible: sidebarVisible || progress > 0
+                clip: true
+                Layout.preferredWidth: 290 * progress
                 Layout.fillHeight: true
-                fillColor: Theme.surfaceGlass
 
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: 12
-                    spacing: 10
+                GlassCard {
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.right: parent.right
+                    width: 280
+                    opacity: Math.min(1.0, sidebarSlot.progress * 1.6)  // fade a bit ahead of the slide
+                    fillColor: Theme.surfaceGlass
 
-                    // Section header
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        spacing: 10
 
-                        Text {
-                            text: {
-                                if (sidebarSection === "hosts") return "主机"
-                                if (sidebarSection === "keys") return "SSH 密钥"
-                                if (sidebarSection === "snippets") return "命令片段"
-                                if (sidebarSection === "scripts") return "脚本库"
-                                return "主机指纹"
-                            }
-                            font.family: Theme.fontSans
-                            font.pixelSize: 14
-                            font.weight: Font.DemiBold
-                            color: Theme.textPrimary
-                        }
-
-                        Rectangle {
-                            implicitWidth: countTxt.implicitWidth + 12
-                            height: 20
-                            radius: 10
-                            color: Theme.surfaceHover
-                            Text {
-                                id: countTxt
-                                anchors.centerIn: parent
-                                text: mainWindow.sidebarSource.length
-                                font.family: Theme.fontMono
-                                font.pixelSize: 11
-                                color: Theme.textSecondary
-                            }
-                        }
-
-                        Item { Layout.fillWidth: true }
-                    }
-
-                    // Search + Add bar
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-
-                        GlassTextField {
-                            id: searchBox
+                        // Section header
+                        RowLayout {
                             Layout.fillWidth: true
-                            implicitHeight: 32
-                            placeholderText: "搜索…  " + mainWindow.keyHint("app.search")
-                            font.family: Theme.fontSans
-                            font.pixelSize: 12
-                            onTextChanged: searchQuery = text.trim().toLowerCase()
-                            // Enter runs the first match (connect host / run snippet ...), Esc clears.
-                            onAccepted: {
-                                const rows = mainWindow.filteredSidebarModel
-                                for (let i = 0; i < rows.length; ++i) {
-                                    if (!rows[i].isHeader) {
-                                        mainWindow.runPrimaryAction(rows[i])
-                                        return
-                                    }
+                            spacing: 6
+
+                            Text {
+                                text: {
+                                    if (sidebarSection === "hosts") return "主机"
+                                    if (sidebarSection === "keys") return "SSH 密钥"
+                                    if (sidebarSection === "snippets") return "命令片段"
+                                    if (sidebarSection === "scripts") return "脚本库"
+                                    return "主机指纹"
                                 }
+                                font.family: Theme.fontSans
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                                color: Theme.textPrimary
                             }
-                            Keys.onEscapePressed: {
-                                if (text !== "") {
-                                    text = ""
-                                } else {
-                                    mainWindow.focusTerminal()
-                                }
-                            }
-                        }
 
-                        GlassButton {
-                            visible: sidebarSection !== "known_hosts"
-                            text: "+"
-                            variant: "secondary"
-                            implicitWidth: 32
-                            implicitHeight: 32
-                            tooltip: sidebarSection === "hosts" ? "新增主机" : (sidebarSection === "keys" ? "新增 / 导入密钥"
-                                     : (sidebarSection === "snippets" ? "新增命令片段" : "新增脚本"))
-                            onClicked: {
-                                if (sidebarSection === "hosts") {
-                                    hostEditorDialog.openForNew()
-                                } else if (sidebarSection === "keys") {
-                                    keyEditorDialog.openForNew()
-                                } else if (sidebarSection === "snippets") {
-                                    snippetEditorDialog.openForNew()
-                                } else if (sidebarSection === "scripts") {
-                                    scriptEditorDialog.openForNew()
-                                }
-                            }
-                        }
-                    }
-
-                    // List area
-                    ListView {
-                        id: sidebarList
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        clip: true
-                        spacing: 6
-                        model: mainWindow.filteredSidebarModel
-
-                        // Empty / no-match hint instead of a blank panel
-                        GlassButton {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.top: emptyHint.bottom
-                            anchors.topMargin: 12
-                            visible: emptyHint.visible && searchQuery === "" && sidebarSection === "hosts"
-                            text: "从 ~/.ssh 导入"
-                            implicitHeight: 30
-                            tooltip: "导入 ssh config 中的主机、私钥与 known_hosts"
-                            onClicked: mainWindow.importSsh("")
-                        }
-                        Text {
-                            id: emptyHint
-                            anchors.centerIn: parent
-                            width: parent.width - 24
-                            visible: mainWindow.sidebarSource.length === 0
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
-                            lineHeight: 1.3
-                            text: {
-                                if (searchQuery !== "") return "没有匹配「" + searchBox.text.trim() + "」的条目"
-                                if (sidebarSection === "hosts") return "还没有保存的主机\n点击右上角 + 添加" + (mainWindow.keyHint("app.quickConnect") !== "" ? "，或用 " + mainWindow.keyHint("app.quickConnect") + " 快速直连" : "")
-                                if (sidebarSection === "keys") return "还没有 SSH 密钥\n点击 + 生成新密钥或导入已有私钥"
-                                if (sidebarSection === "snippets") return "还没有命令片段\n把常用命令存成片段，一键发送到终端"
-                                if (sidebarSection === "scripts") return "还没有脚本\n脚本可批量在多台主机上执行"
-                                return "还没有受信任的主机指纹\n首次连接主机并确认后会出现在这里"
-                            }
-                            font.family: Theme.fontSans
-                            font.pixelSize: 12
-                            color: Theme.textMuted
-                        }
-
-                        delegate: Rectangle {
-                            id: card
-                            required property var modelData
-                            // HoverHandler (unlike MouseArea.containsMouse) stays hovered over child buttons.
-                            readonly property bool isHeader: modelData.isHeader === true
-                            readonly property bool hovered: cardHoverHandler.hovered && !isHeader
-                            width: sidebarList.width
-                            height: isHeader ? 26 : 60
-                            radius: Theme.radiusMd
-                            color: isHeader ? "transparent" : (hovered ? Theme.surfaceGlassStrong : Qt.rgba(1.0, 1.0, 1.0, 0.52))
-                            border.width: isHeader ? 0 : 1
-                            border.color: hovered ? Theme.borderGlass : Theme.borderSubtle
-
-                            HoverHandler { id: cardHoverHandler }
-
-                            // Section header (置顶 / 最近连接 / 分组), click to collapse.
-                            RowLayout {
-                                visible: card.isHeader
-                                anchors.fill: parent
-                                anchors.leftMargin: 4
-                                anchors.rightMargin: 4
-                                spacing: 6
+                            Rectangle {
+                                implicitWidth: countTxt.implicitWidth + 12
+                                height: 20
+                                radius: 10
+                                color: Theme.surfaceHover
                                 Text {
-                                    text: card.isHeader && mainWindow.collapsedSections[modelData.key] ? "▸" : "▾"
+                                    id: countTxt
+                                    anchors.centerIn: parent
+                                    text: mainWindow.sidebarSource.length
+                                    font.family: Theme.fontMono
                                     font.pixelSize: 11
-                                    color: Theme.textMuted
-                                }
-                                Text {
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
-                                    text: card.isHeader ? modelData.title : ""
-                                    font.family: Theme.fontSans
-                                    font.pixelSize: 11
-                                    font.weight: Font.DemiBold
                                     color: Theme.textSecondary
                                 }
-                                Text {
-                                    text: card.isHeader ? modelData.count : ""
-                                    font.family: Theme.fontMono
-                                    font.pixelSize: 10
-                                    color: Theme.textMuted
-                                }
                             }
 
-                            MouseArea {
-                                anchors.fill: parent
-                                acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                cursorShape: card.isHeader ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                onClicked: (mouse) => {
-                                    if (card.isHeader) {
-                                        mainWindow.toggleSection(modelData.key)
-                                    } else if (mouse.button === Qt.RightButton) {
-                                        itemMenu.openFor(modelData, sidebarSection)
-                                    }
-                                }
-                                onDoubleClicked: (mouse) => {
-                                    if (!card.isHeader && mouse.button === Qt.LeftButton) mainWindow.runPrimaryAction(modelData)
-                                }
-                            }
+                            Item { Layout.fillWidth: true }
+                        }
 
-                            RowLayout {
-                                visible: !card.isHeader
-                                anchors.fill: parent
-                                anchors.leftMargin: 10
-                                anchors.rightMargin: 8
-                                spacing: 4
+                        // Search + Add bar
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
 
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 2
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        elide: Text.ElideRight
-                                        text: sidebarSection === "known_hosts"
-                                              ? (modelData.hostPattern + ":" + modelData.port)
-                                              : ((modelData.pinned ? "★ " : "") + (modelData.label || ""))
-                                        font.family: Theme.fontSans
-                                        font.pixelSize: 13
-                                        font.weight: Font.Medium
-                                        color: Theme.textPrimary
-                                    }
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        elide: Text.ElideRight
-                                        text: {
-                                            if (sidebarSection === "hosts") {
-                                                const jSuffix = modelData.jumpHostId ? " · 跳板" : ""
-                                                return modelData.username + "@" + modelData.hostname + ":" + modelData.port + jSuffix
-                                            }
-                                            if (sidebarSection === "keys") {
-                                                const fp = modelData.fingerprint ? (" · " + modelData.fingerprint) : ""
-                                                return (modelData.keyType || "").toUpperCase() + (modelData.hasPassphrase ? " · 口令" : "") + fp
-                                            }
-                                            if (sidebarSection === "snippets") {
-                                                return modelData.command || ""
-                                            }
-                                            if (sidebarSection === "scripts") {
-                                                const interp = modelData.interpreter === "/bin/sh" ? "sh"
-                                                             : (modelData.interpreter === "/usr/bin/env python3" ? "Python3"
-                                                             : (modelData.interpreter === "powershell" ? "PowerShell"
-                                                             : (modelData.interpreter === "auto" ? "Auto" : "Bash")))
-                                                return interp + " · " + (modelData.category || "General")
-                                            }
-                                            return modelData.fingerprint || ""
+                            GlassTextField {
+                                id: searchBox
+                                Layout.fillWidth: true
+                                implicitHeight: 32
+                                placeholderText: "搜索…  " + mainWindow.keyHint("app.search")
+                                font.family: Theme.fontSans
+                                font.pixelSize: 12
+                                onTextChanged: searchQuery = text.trim().toLowerCase()
+                                // Enter runs the first match (connect host / run snippet ...), Esc clears.
+                                onAccepted: {
+                                    const rows = mainWindow.filteredSidebarModel
+                                    for (let i = 0; i < rows.length; ++i) {
+                                        if (!rows[i].isHeader) {
+                                            mainWindow.runPrimaryAction(rows[i])
+                                            return
                                         }
-                                        font.family: Theme.fontMono
+                                    }
+                                }
+                                Keys.onEscapePressed: {
+                                    if (text !== "") {
+                                        text = ""
+                                    } else {
+                                        mainWindow.focusTerminal()
+                                    }
+                                }
+                            }
+
+                            GlassButton {
+                                visible: sidebarSection !== "known_hosts"
+                                text: "+"
+                                variant: "secondary"
+                                implicitWidth: 32
+                                implicitHeight: 32
+                                tooltip: sidebarSection === "hosts" ? "新增主机" : (sidebarSection === "keys" ? "新增 / 导入密钥"
+                                         : (sidebarSection === "snippets" ? "新增命令片段" : "新增脚本"))
+                                onClicked: {
+                                    if (sidebarSection === "hosts") {
+                                        hostEditorDialog.openForNew()
+                                    } else if (sidebarSection === "keys") {
+                                        keyEditorDialog.openForNew()
+                                    } else if (sidebarSection === "snippets") {
+                                        snippetEditorDialog.openForNew()
+                                    } else if (sidebarSection === "scripts") {
+                                        scriptEditorDialog.openForNew()
+                                    }
+                                }
+                            }
+                        }
+
+                        // List area
+                        ListView {
+                            id: sidebarList
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+                            spacing: 6
+                            model: mainWindow.filteredSidebarModel
+
+                            // Switching section: the new list fades in and settles up a few pixels.
+                            // (Rows themselves are not animated: the model is rebuilt on every change.)
+                            transform: Translate { id: sidebarListShift }
+                            Connections {
+                                target: mainWindow
+                                function onSidebarSectionChanged() { sidebarListEnter.restart() }
+                            }
+                            ParallelAnimation {
+                                id: sidebarListEnter
+                                NumberAnimation { target: sidebarList; property: "opacity"; from: 0.0; to: 1.0; duration: Theme.motionNormal; easing.type: Theme.easeEnter }
+                                NumberAnimation { target: sidebarListShift; property: "y"; from: 6; to: 0; duration: Theme.motionNormal; easing.type: Theme.easeEnter }
+                            }
+
+                            // Empty / no-match hint instead of a blank panel
+                            GlassButton {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.top: emptyHint.bottom
+                                anchors.topMargin: 12
+                                visible: emptyHint.visible && searchQuery === "" && sidebarSection === "hosts"
+                                text: "从 ~/.ssh 导入"
+                                implicitHeight: 30
+                                tooltip: "导入 ssh config 中的主机、私钥与 known_hosts"
+                                onClicked: mainWindow.importSsh("")
+                            }
+                            Text {
+                                id: emptyHint
+                                anchors.centerIn: parent
+                                width: parent.width - 24
+                                visible: mainWindow.sidebarSource.length === 0
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.WordWrap
+                                lineHeight: 1.3
+                                text: {
+                                    if (searchQuery !== "") return "没有匹配「" + searchBox.text.trim() + "」的条目"
+                                    if (sidebarSection === "hosts") return "还没有保存的主机\n点击右上角 + 添加" + (mainWindow.keyHint("app.quickConnect") !== "" ? "，或用 " + mainWindow.keyHint("app.quickConnect") + " 快速直连" : "")
+                                    if (sidebarSection === "keys") return "还没有 SSH 密钥\n点击 + 生成新密钥或导入已有私钥"
+                                    if (sidebarSection === "snippets") return "还没有命令片段\n把常用命令存成片段，一键发送到终端"
+                                    if (sidebarSection === "scripts") return "还没有脚本\n脚本可批量在多台主机上执行"
+                                    return "还没有受信任的主机指纹\n首次连接主机并确认后会出现在这里"
+                                }
+                                font.family: Theme.fontSans
+                                font.pixelSize: 12
+                                color: Theme.textMuted
+                            }
+
+                            delegate: Rectangle {
+                                id: card
+                                required property var modelData
+                                // HoverHandler (unlike MouseArea.containsMouse) stays hovered over child buttons.
+                                readonly property bool isHeader: modelData.isHeader === true
+                                readonly property bool hovered: cardHoverHandler.hovered && !isHeader
+                                width: sidebarList.width
+                                height: isHeader ? 26 : 60
+                                radius: Theme.radiusMd
+                                color: isHeader ? "transparent" : (hovered ? Theme.surfaceGlassStrong : Qt.rgba(1.0, 1.0, 1.0, 0.52))
+                                border.width: isHeader ? 0 : 1
+                                border.color: hovered ? Theme.borderGlass : Theme.borderSubtle
+
+                                HoverHandler { id: cardHoverHandler }
+
+                                // Section header (置顶 / 最近连接 / 分组), click to collapse.
+                                RowLayout {
+                                    visible: card.isHeader
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 4
+                                    anchors.rightMargin: 4
+                                    spacing: 6
+                                    Text {
+                                        text: card.isHeader && mainWindow.collapsedSections[modelData.key] ? "▸" : "▾"
                                         font.pixelSize: 11
+                                        color: Theme.textMuted
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                        text: card.isHeader ? modelData.title : ""
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
                                         color: Theme.textSecondary
                                     }
-                                }
-
-                                GlassButton {
-                                    visible: sidebarSection === "hosts"
-                                    text: "连接"
-                                    variant: "secondary"
-                                    implicitWidth: 42
-                                    implicitHeight: 26
-                                    fontSize: 11
-                                    onClicked: {
-                                        workspaceMode = "terminal"
-                                        sessionManager.connectHost(modelData.id)
+                                    Text {
+                                        text: card.isHeader ? modelData.count : ""
+                                        font.family: Theme.fontMono
+                                        font.pixelSize: 10
+                                        color: Theme.textMuted
                                     }
                                 }
 
-                                GlassButton {
-                                    visible: sidebarSection === "keys"
-                                    text: "上传"
-                                    variant: "secondary"
-                                    implicitWidth: 42
-                                    implicitHeight: 26
-                                    fontSize: 11
-                                    onClicked: keyDeployDialog.openForKey(modelData)
+                                MouseArea {
+                                    anchors.fill: parent
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                    cursorShape: card.isHeader ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: (mouse) => {
+                                        if (card.isHeader) {
+                                            mainWindow.toggleSection(modelData.key)
+                                        } else if (mouse.button === Qt.RightButton) {
+                                            itemMenu.openFor(modelData, sidebarSection)
+                                        }
+                                    }
+                                    onDoubleClicked: (mouse) => {
+                                        if (!card.isHeader && mouse.button === Qt.LeftButton) mainWindow.runPrimaryAction(modelData)
+                                    }
                                 }
 
-                                GlassButton {
-                                    visible: sidebarSection === "snippets"
-                                    text: "执行"
-                                    variant: "secondary"
-                                    implicitWidth: 42
-                                    implicitHeight: 26
-                                    fontSize: 11
-                                    tooltip: "发送到当前终端并回车"
-                                    onClicked: mainWindow.runPrimaryAction(modelData)
-                                }
+                                RowLayout {
+                                    visible: !card.isHeader
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+                                    spacing: 4
 
-                                GlassButton {
-                                    visible: sidebarSection === "scripts"
-                                    text: "运行"
-                                    variant: "secondary"
-                                    implicitWidth: 42
-                                    implicitHeight: 26
-                                    fontSize: 11
-                                    onClicked: scriptRunDialog.openForScript(modelData)
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: sidebarSection === "known_hosts"
+                                                  ? (modelData.hostPattern + ":" + modelData.port)
+                                                  : ((modelData.pinned ? "★ " : "") + (modelData.label || ""))
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: 13
+                                            font.weight: Font.Medium
+                                            color: Theme.textPrimary
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: {
+                                                if (sidebarSection === "hosts") {
+                                                    const jSuffix = modelData.jumpHostId ? " · 跳板" : ""
+                                                    return modelData.username + "@" + modelData.hostname + ":" + modelData.port + jSuffix
+                                                }
+                                                if (sidebarSection === "keys") {
+                                                    const fp = modelData.fingerprint ? (" · " + modelData.fingerprint) : ""
+                                                    return (modelData.keyType || "").toUpperCase() + (modelData.hasPassphrase ? " · 口令" : "") + fp
+                                                }
+                                                if (sidebarSection === "snippets") {
+                                                    return modelData.command || ""
+                                                }
+                                                if (sidebarSection === "scripts") {
+                                                    const interp = modelData.interpreter === "/bin/sh" ? "sh"
+                                                                 : (modelData.interpreter === "/usr/bin/env python3" ? "Python3"
+                                                                 : (modelData.interpreter === "powershell" ? "PowerShell"
+                                                                 : (modelData.interpreter === "auto" ? "Auto" : "Bash")))
+                                                    return interp + " · " + (modelData.category || "General")
+                                                }
+                                                return modelData.fingerprint || ""
+                                            }
+                                            font.family: Theme.fontMono
+                                            font.pixelSize: 11
+                                            color: Theme.textSecondary
+                                        }
+                                    }
+
+                                    GlassButton {
+                                        visible: sidebarSection === "hosts"
+                                        text: "连接"
+                                        variant: "secondary"
+                                        implicitWidth: 42
+                                        implicitHeight: 26
+                                        fontSize: 11
+                                        onClicked: {
+                                            workspaceMode = "terminal"
+                                            sessionManager.connectHost(modelData.id)
+                                        }
+                                    }
+
+                                    GlassButton {
+                                        visible: sidebarSection === "keys"
+                                        text: "上传"
+                                        variant: "secondary"
+                                        implicitWidth: 42
+                                        implicitHeight: 26
+                                        fontSize: 11
+                                        onClicked: keyDeployDialog.openForKey(modelData)
+                                    }
+
+                                    GlassButton {
+                                        visible: sidebarSection === "snippets"
+                                        text: "执行"
+                                        variant: "secondary"
+                                        implicitWidth: 42
+                                        implicitHeight: 26
+                                        fontSize: 11
+                                        tooltip: "发送到当前终端并回车"
+                                        onClicked: mainWindow.runPrimaryAction(modelData)
+                                    }
+
+                                    GlassButton {
+                                        visible: sidebarSection === "scripts"
+                                        text: "运行"
+                                        variant: "secondary"
+                                        implicitWidth: 42
+                                        implicitHeight: 26
+                                        fontSize: 11
+                                        onClicked: scriptRunDialog.openForScript(modelData)
+                                    }
                                 }
                             }
                         }
@@ -1434,12 +1555,22 @@ ApplicationWindow {
             GlassCard {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                Layout.leftMargin: 10
                 fillColor: Theme.surfaceGlassSubtle
 
                 // Tunnel View
                 PortForwardPanel {
                     anchors.fill: parent
-                    visible: workspaceMode === "tunnel"
+                    id: tunnelView
+                    // Cross-fade between workspace views, with the incoming one settling up a few pixels.
+                    readonly property bool shown: workspaceMode === "tunnel"
+                    visible: shown || opacity > 0
+                    opacity: shown ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    transform: Translate {
+                        y: tunnelView.shown ? 0 : 8
+                        Behavior on y { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    }
                     vaultController: mainWindow.appVault
                     portForwardController: mainWindow.appPortForward
                     onRequestNewRule: portForwardEditorDialog.openForNew()
@@ -1453,7 +1584,16 @@ ApplicationWindow {
                 // SFTP Dual-Pane View
                 SftpPanel {
                     anchors.fill: parent
-                    visible: workspaceMode === "sftp"
+                    id: sftpView
+                    // Cross-fade between workspace views, with the incoming one settling up a few pixels.
+                    readonly property bool shown: workspaceMode === "sftp"
+                    visible: shown || opacity > 0
+                    opacity: shown ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    transform: Translate {
+                        y: sftpView.shown ? 0 : 8
+                        Behavior on y { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    }
                     vaultController: mainWindow.appVault
                     sftpController: mainWindow.appSftp
                 }
@@ -1463,7 +1603,16 @@ ApplicationWindow {
                     anchors.centerIn: parent
                     width: 420
                     spacing: 14
-                    visible: workspaceMode === "terminal" && sessionManager.activeTab === null
+                    id: emptyTerminalView
+                    // Cross-fade between workspace views, with the incoming one settling up a few pixels.
+                    readonly property bool shown: workspaceMode === "terminal" && sessionManager.activeTab === null
+                    visible: shown || opacity > 0
+                    opacity: shown ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    transform: Translate {
+                        y: emptyTerminalView.shown ? 0 : 8
+                        Behavior on y { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    }
 
                     Image {
                         source: "qrc:/qt/qml/Krysh/assets/empty_terminal_art.png"
@@ -1538,7 +1687,16 @@ ApplicationWindow {
                 ColumnLayout {
                     anchors.fill: parent
                     spacing: 0
-                    visible: workspaceMode === "terminal" && sessionManager.activeTab !== null
+                    id: terminalView
+                    // Cross-fade between workspace views, with the incoming one settling up a few pixels.
+                    readonly property bool shown: workspaceMode === "terminal" && sessionManager.activeTab !== null
+                    visible: shown || opacity > 0
+                    opacity: shown ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    transform: Translate {
+                        y: terminalView.shown ? 0 : 8
+                        Behavior on y { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    }
 
                     Rectangle {
                         Layout.fillWidth: true
@@ -1763,6 +1921,7 @@ ApplicationWindow {
                             TerminalCanvasItem {
                                 id: terminalCanvas
                                 anchors.fill: parent
+                                resizeDeferred: mainWindow.sidebarAnimating
                                 anchors.margins: mainWindow.appSession.splitMode !== "none" ? 2 : 0
                                 tab: mainWindow.appSession.activeTab
                                 sessionManager: mainWindow.appSession
@@ -1786,6 +1945,7 @@ ApplicationWindow {
                             TerminalCanvasItem {
                                 id: secondaryCanvas
                                 anchors.fill: parent
+                                resizeDeferred: mainWindow.sidebarAnimating
                                 anchors.margins: 2
                                 tab: mainWindow.appSession.secondaryTab
                                 sessionManager: mainWindow.appSession
@@ -1802,7 +1962,15 @@ ApplicationWindow {
                     id: findBar
                     property bool open: false
                     property var target: terminalCanvas
-                    visible: open && workspaceMode === "terminal" && sessionManager.activeTab !== null
+                    // Drops in from just above its spot while fading in; lifts back out on close.
+                    readonly property bool shown: open && workspaceMode === "terminal" && sessionManager.activeTab !== null
+                    visible: shown || opacity > 0
+                    opacity: shown ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: findBar.shown ? Theme.motionNormal : Theme.motionFast; easing.type: Theme.easeEnter } }
+                    transform: Translate {
+                        y: findBar.shown ? 0 : -10
+                        Behavior on y { NumberAnimation { duration: Theme.motionNormal; easing.type: Theme.easeEnter } }
+                    }
                     z: 50
                     anchors.top: parent.top
                     anchors.topMargin: 44
@@ -2063,6 +2231,12 @@ ApplicationWindow {
         onRequestImportBundle: importBundleDialog.open()
         onRequestImportSsh: mainWindow.importSsh("")
         onRequestImportSshFrom: sshDirDialog.open()
+        onRequestChangePassword: changePasswordDialog.open()
+    }
+
+    ChangePasswordDialog {
+        id: changePasswordDialog
+        cloudSyncController: mainWindow.appCloudSync
     }
 
     QuickConnectDialog {

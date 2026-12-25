@@ -7,11 +7,19 @@
 ## 在 macOS 上构建与运行
 
 ```bash
-# 1. 安装依赖（需 Xcode 16+、cmake、ninja、xcodegen 及 vcpkg）
+# 1. 安装依赖（需 Xcode 16+、cmake、ninja、xcodegen、autoconf、autoconf-archive、automake、libtool 及 vcpkg）
 ./clients/ios/scripts/build_xcframework.sh
 
-# 2. 生成 Xcode 工程并打开
-cd clients/ios
-xcodegen generate
-open Krysh.xcodeproj
+# 2. 编译真机版并打包未签名 IPA，输出到 build/ios-ipa/Krysh-unsigned.ipa
+./clients/ios/scripts/build_ipa.sh
+```
+
+只构建真机（arm64）版本，不支持模拟器。
+
+## 安装
+
+把下面的链接填入全能签的「软件源」，用自己的证书签名安装。CI 每次构建成功后自动更新：
+
+```
+https://raw.githubusercontent.com/0xSny/Krysh/ios-source/source.json
 ```

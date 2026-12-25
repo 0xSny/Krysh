@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -15,6 +16,10 @@
 #include <vector>
 
 namespace krysh::ssh {
+
+namespace detail {
+class SocketWaker;
+}
 
 class SshSession {
 public:
@@ -47,6 +52,10 @@ private:
 
     std::mutex thread_mutex_;
     std::thread worker_thread_;
+
+    /// Wakes the worker's idle socket wait when input, a resize or a stop is queued, so
+    /// keystrokes go out immediately instead of on the next poll timeout.
+    std::unique_ptr<detail::SocketWaker> waker_;
 };
 
 }  // namespace krysh::ssh

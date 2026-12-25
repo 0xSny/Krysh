@@ -813,12 +813,12 @@ void PortForwardTunnel::forward_loop(Impl* impl,
 #else
                 std::vector<struct pollfd> pfds;
                 if (impl->listen_sock != kInvalidSocket) {
-                    pfds.push_back(struct pollfd{impl->listen_sock, POLLIN, 0});
+                    pfds.push_back(pollfd{impl->listen_sock, POLLIN, 0});
                 }
                 std::size_t ssh_pfd_idx = static_cast<std::size_t>(-1);
                 if (impl->ssh_sock != kInvalidSocket && !(conns.empty() && ssh_idle_unread)) {
                     ssh_pfd_idx = pfds.size();
-                    pfds.push_back(struct pollfd{impl->ssh_sock, POLLIN, 0});
+                    pfds.push_back(pollfd{impl->ssh_sock, POLLIN, 0});
                 }
                 for (const auto& c : conns) {
                     if (c.sock != kInvalidSocket) {
@@ -827,7 +827,7 @@ void PortForwardTunnel::forward_loop(Impl* impl,
                             ev |= POLLOUT;
                         }
                         if (ev != 0) {
-                            pfds.push_back(struct pollfd{c.sock, ev, 0});
+                            pfds.push_back(pollfd{c.sock, ev, 0});
                         }
                     }
                 }

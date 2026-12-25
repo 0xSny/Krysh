@@ -29,6 +29,20 @@ public:
         std::vector<TerminalLine> lines;
     };
 
+    /// Everything a renderer has not drawn yet, captured atomically with the row contents.
+    struct RenderUpdate {
+        int cols = 0;
+        int rows = 0;
+        int scrollback = 0;
+        /// `lines` holds every visible row; redraw from scratch.
+        bool full = false;
+        /// When !full: the live view moved up by this many rows since the last update (shift the
+        /// previous frame up before drawing `lines`). Always < rows.
+        int scroll_up = 0;
+        CursorState cursor{};
+        std::vector<RenderRow> lines;  // rows to redraw, ascending by row index
+    };
+
     /// One search hit: logical line (0 = oldest scrollback line) and cell columns [start_col, end_col).
     struct SearchMatch {
         int line = 0;
@@ -69,6 +83,15 @@ public:
 
     /// Atomically snapshots the entire visible screen under a single lock acquisition.
     [[nodiscard]] ScreenSnapshot snapshot(int scroll_offset = 0) const;
+
+    /// Takes the damage accumulated for `renderer` (registered with add_renderer) since its
+    /// previous call, together with the contents of exactly the rows it must redraw, under one
+    /// lock. A full update is returned on first use, after resizes and mode switches, when
+    /// `force_full` is set, or whenever the view is scrolled into history (scroll_offset > 0)
+    /// and anything changed.
+    [[nodiscard]] RenderUpdate take_render_update(const ITerminalRenderer* renderer,
+                                                  int scroll_offset,
+                                                  bool force_full);
 
     /// Extracts plain UTF-8 text between two logical lines in [0, total_lines),
     /// where line 0 is the oldest scrollback line and total_lines - 1 is the bottom live row.
@@ -113,10 +136,27 @@ private:
         std::vector<std::uint8_t> output_bytes;
     };
 
+    struct StoredLine {
+        std::vector<RenderCell> cells;
+        bool wrapped = false;
+    };
+
+    /// Per-renderer damage since that renderer's last take_render_update().
+    struct RendererDamage {
+        const ITerminalRenderer* renderer = nullptr;
+        std::vector<bool> dirty;
+        int scroll_up = 0;
+        bool full = true;
+    };
+
     void mark_row_dirty_locked(int row);
     void mark_all_dirty_locked();
+    void scroll_up_locked(int lines);
     void dispatch_events(PendingEvents& events, const OutputCallback& out_cb) const;
     TerminalLine read_live_row_locked(int row) const;
+    void read_live_render_row_locked(int row, std::vector<RenderCell>& out, bool& wrapped) const;
+    void read_visible_render_row_locked(int row, int scroll_offset, RenderRow& out) const;
+    [[nodiscard]] static TerminalLine to_terminal_line(const StoredLine& line);
     [[nodiscard]] bool query_vterm_bracketed_paste_locked() const;
 
     friend struct VTermBridge;
@@ -129,8 +169,9 @@ private:
     int rows_ = 24;
     int max_scrollback_ = 10000;
 
-    std::deque<TerminalLine> scrollback_;
+    std::deque<StoredLine> scrollback_;
     std::vector<bool> dirty_rows_;
+    std::vector<RendererDamage> damage_;  // guarded by mutex_
     CursorState cursor_{};
     std::string title_;
     bool alt_screen_ = false;

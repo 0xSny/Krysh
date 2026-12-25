@@ -8,10 +8,8 @@ Item {
     required property var sftpController
 
     // Name prompt shared by rename / new folder.
-    Dialog {
+    GlassDialog {
         id: nameDialog
-        modal: true
-        anchors.centerIn: Overlay.overlay
         width: 360
         padding: 20
         property var callback: null
@@ -31,14 +29,13 @@ Item {
             close()
             if (cb) cb(t)
         }
-        onOpened: {
+        onEntering: {
             nameField.forceActiveFocus()
             // Select the stem so typing replaces the name but keeps the extension.
             const dot = nameField.text.lastIndexOf(".")
             nameField.select(0, dot > 0 ? dot : nameField.text.length)
         }
         onClosed: callback = null
-        Overlay.modal: Rectangle { color: Qt.rgba(0.06, 0.09, 0.14, 0.24) }
         background: GlassCard { fillColor: Theme.surfaceGlassStrong; radius: Theme.radiusLg; showShadow: true }
         contentItem: ColumnLayout {
             spacing: 12

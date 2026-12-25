@@ -35,7 +35,8 @@ TEST_CASE("C ABI end-to-end vault lifecycle", "[c_api]") {
     char* err = nullptr;
 
     const krysh_status_t create_rc =
-        krysh_vault_create(dir_utf8.c_str(), "CApiPass#1", 1, &vault, &recovery, &err);
+        // Real (interactive) KDF costs: the prelogin path below rejects weaker parameters.
+        krysh_vault_create(dir_utf8.c_str(), "CApiPass#1", 0, &vault, &recovery, &err);
     INFO("krysh_vault_create error: " << (err ? err : "<null>"));
     REQUIRE(create_rc == KRYSH_OK);
     REQUIRE(vault != nullptr);

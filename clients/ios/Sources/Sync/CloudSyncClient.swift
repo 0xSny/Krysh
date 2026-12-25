@@ -2,12 +2,19 @@ import Foundation
 
 final class CloudSyncClient {
     enum SyncError: LocalizedError {
+        case unauthorized(String)
+        case conflict(String)
         case server(String)
         var errorDescription: String? {
-            if case let .server(msg) = self { return msg }
-            return nil
+            switch self {
+            case let .unauthorized(msg), let .conflict(msg), let .server(msg):
+                return msg
+            }
         }
     }
+
+    private let maxPushBatchRecords = 200
+    private let maxPushBatchBytes = 4 * 1024 * 1024
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -73,7 +80,11 @@ final class CloudSyncClient {
         let http = resp as? HTTPURLResponse
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         guard let status = http?.statusCode, (200..<300).contains(status), let tok = obj["token"] as? String else {
-            throw SyncError.server((obj["error"] as? String) ?? "云端认证失败")
+            let msg = (obj["error"] as? String) ?? "云端认证失败"
+            if http?.statusCode == 401 {
+                throw SyncError.unauthorized(msg)
+            }
+            throw SyncError.server(msg)
         }
         return tok
     }
@@ -91,13 +102,20 @@ final class CloudSyncClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "vault_id": vaultId,
             "header_json": hdrObj,
-        ])
+        ] as [String: Any])
 
         let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            throw SyncError.server((obj["error"] as? String) ?? "上传 Vault Header 失败 (\(code))")
+            let msg = (obj["error"] as? String) ?? "上传 Vault Header 失败 (\(code))"
+            if code == 401 {
+                throw SyncError.unauthorized(msg)
+            }
+            if code == 409 {
+                throw SyncError.conflict(msg)
+            }
+            throw SyncError.server(msg)
         }
     }
 
@@ -117,35 +135,58 @@ final class CloudSyncClient {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            throw SyncError.server((obj["error"] as? String) ?? "获取 Vault Header 失败 (\(status))")
+            let msg = (obj["error"] as? String) ?? "获取 Vault Header 失败 (\(status))"
+            if status == 401 {
+                throw SyncError.unauthorized(msg)
+            }
+            throw SyncError.server(msg)
         }
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Pulls every record after `cursor`, following the server's pages (`has_more`) so each
+    /// request stays small; the result is the concatenation of all pages.
     func pull(serverURL: String, token: String, vaultId: String, cursor: String) async throws -> (nextCursor: String, recordsJSON: String) {
         let url = try validatedEndpoint(serverURL: serverURL, path: "/v1/sync/pull")
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "vault_id": vaultId,
-            "cursor": cursor,
-        ])
+        var current = cursor
+        var allRecords: [Any] = []
+        while true {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "vault_id": vaultId,
+                "cursor": current,
+                "limit": 500,
+            ] as [String: Any])
 
-        let (data, resp) = try await session.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code),
-              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            let errObj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            throw SyncError.server((errObj["error"] as? String) ?? "拉取云端增量失败 (\(code))")
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                let errObj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                let msg = (errObj["error"] as? String) ?? "拉取云端增量失败 (\(code))"
+                if code == 401 {
+                    throw SyncError.unauthorized(msg)
+                }
+                throw SyncError.server(msg)
+            }
+
+            allRecords.append(contentsOf: (obj["records"] as? [Any]) ?? [])
+            let next = (obj["next_cursor"] as? String) ?? current
+            // Older servers omit has_more and return everything in one response.
+            let hasMore = (obj["has_more"] as? Bool) ?? false
+            let advanced = next != current
+            current = next
+            if !hasMore || !advanced {
+                break
+            }
         }
 
-        let nextCursor = (obj["next_cursor"] as? String) ?? cursor
-        let recordsAny = obj["records"] ?? []
-        let recordsData = try JSONSerialization.data(withJSONObject: recordsAny)
-        return (nextCursor, String(decoding: recordsData, as: UTF8.self))
+        let recordsData = try JSONSerialization.data(withJSONObject: allRecords)
+        return (current, String(decoding: recordsData, as: UTF8.self))
     }
 
     func push(serverURL: String, token: String, vaultId: String, recordsJSON: String) async throws -> (acceptedIds: [String], conflicts: Int, newCursor: String, serverRecordsJSON: String?) {
@@ -153,30 +194,76 @@ final class CloudSyncClient {
         guard let recordsAny = try JSONSerialization.jsonObject(with: Data(recordsJSON.utf8)) as? [Any] else {
             throw SyncError.server("无效的同步数据")
         }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "vault_id": vaultId,
-            "records": recordsAny,
-        ])
-
-        let (data, resp) = try await session.data(for: req)
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        guard status == 200 || status == 409 else {
-            throw SyncError.server((obj["error"] as? String) ?? "上传云端失败 (\(status))")
+        if recordsAny.isEmpty {
+            return ([], 0, "", nil)
         }
-        let accepted = (obj["accepted_ids"] as? [String]) ?? []
-        let conflictArr = (obj["conflicts"] as? [[String: Any]]) ?? []
-        let cursor = (obj["new_cursor"] as? String) ?? ""
-        let srvRecords = conflictArr.compactMap { $0["server_record"] }
+
+        var batches: [[Any]] = []
+        var currentBatch: [Any] = []
+        var currentBytes = 0
+        for rec in recordsAny {
+            let ctLen: Int
+            if let dict = rec as? [String: Any], let ct = dict["ciphertext_b64"] as? String {
+                ctLen = ct.utf8.count
+            } else {
+                ctLen = 1024
+            }
+            let estBytes = ctLen + 512
+            if !currentBatch.isEmpty &&
+                (currentBatch.count >= maxPushBatchRecords || currentBytes + estBytes > maxPushBatchBytes) {
+                batches.append(currentBatch)
+                currentBatch = []
+                currentBytes = 0
+            }
+            currentBatch.append(rec)
+            currentBytes += estBytes
+        }
+        if !currentBatch.isEmpty {
+            batches.append(currentBatch)
+        }
+
+        var allAccepted: [String] = []
+        var totalConflicts = 0
+        var latestCursor = ""
+        var allServerRecords: [Any] = []
+
+        for batch in batches {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "vault_id": vaultId,
+                "records": batch,
+            ] as [String: Any])
+
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            if status == 401 {
+                throw SyncError.unauthorized((obj["error"] as? String) ?? "云端登录已过期")
+            }
+            guard status == 200 || status == 409 else {
+                throw SyncError.server((obj["error"] as? String) ?? "上传云端失败 (\(status))")
+            }
+            let accepted = (obj["accepted_ids"] as? [String]) ?? []
+            let conflictArr = (obj["conflicts"] as? [[String: Any]]) ?? []
+            if let cursor = obj["new_cursor"] as? String, !cursor.isEmpty {
+                latestCursor = cursor
+            }
+            allAccepted.append(contentsOf: accepted)
+            totalConflicts += conflictArr.count
+            allServerRecords.append(contentsOf: conflictArr.compactMap { $0["server_record"] })
+            if accepted.isEmpty && !conflictArr.isEmpty {
+                break
+            }
+        }
+
         var srvRecordsJSON: String?
-        if !srvRecords.isEmpty, let srvData = try? JSONSerialization.data(withJSONObject: srvRecords) {
+        if !allServerRecords.isEmpty,
+           let srvData = try? JSONSerialization.data(withJSONObject: allServerRecords) {
             srvRecordsJSON = String(decoding: srvData, as: UTF8.self)
         }
-        return (accepted, conflictArr.count, cursor, srvRecordsJSON)
+        return (allAccepted, totalConflicts, latestCursor, srvRecordsJSON)
     }
 }
