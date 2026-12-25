@@ -108,6 +108,7 @@ public:
 signals:
     void stateChanged();
     void lastErrorChanged();
+    void vaultDataMutated();
     void hostsChanged();
     void groupsChanged();
     void sshKeysChanged();

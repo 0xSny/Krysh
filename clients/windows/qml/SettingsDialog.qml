@@ -627,20 +627,26 @@ GlassDialog {
                     SectionTitle { text: "端到端加密云同步" }
                     SectionCard {
                         SettingRow {
-                            title: cloudSyncController.loggedIn ? ("已连接：" + cloudSyncController.username) : "未开启云同步"
-                            description: cloudSyncController.loggedIn
-                                         ? cloudSyncController.statusText
-                                         : "可选配置自建零知识同步服务，数据在本机加密后再上传"
+                            id: syncStatusRow
+                            readonly property bool syncActive: cloudSyncController.loggedIn || cloudSyncController.cloudLinked
+                            title: syncStatusRow.syncActive ? ("自动同步已开启：" + cloudSyncController.username) : "未开启云同步"
+                            description: syncStatusRow.syncActive
+                                         ? (cloudSyncController.lastError !== ""
+                                            ? cloudSyncController.lastError
+                                            : ("后台静默同步 · " + cloudSyncController.statusText))
+                                         : "配置自建零知识同步服务后，所有修改将在后台静默加密同步"
                             Rectangle {
-                                visible: cloudSyncController.loggedIn
+                                visible: syncStatusRow.syncActive
                                 width: 8
                                 height: 8
                                 radius: 4
-                                color: Theme.success
+                                color: cloudSyncController.loggedIn
+                                       ? Theme.success
+                                       : (cloudSyncController.lastError !== "" ? Theme.danger : Theme.warning)
                             }
                             GlassButton {
-                                text: cloudSyncController.loggedIn ? "管理同步" : "配置云同步"
-                                variant: cloudSyncController.loggedIn ? "secondary" : "primary"
+                                text: syncStatusRow.syncActive ? "同步账号" : "配置云同步"
+                                variant: syncStatusRow.syncActive ? "secondary" : "primary"
                                 implicitWidth: 96
                                 implicitHeight: 30
                                 onClicked: {

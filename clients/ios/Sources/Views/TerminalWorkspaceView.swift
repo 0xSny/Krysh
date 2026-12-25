@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TerminalWorkspaceView: View {
     @Bindable var appState: AppState
+    @State private var showScriptsDrawer = false
 
     private var activeSession: TerminalSessionModel? {
         appState.sessions.first { $0.id == appState.activeSessionId } ?? appState.sessions.first
@@ -69,6 +70,22 @@ struct TerminalWorkspaceView: View {
             }
             .navigationTitle("终端")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if activeSession != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showScriptsDrawer = true
+                        } label: {
+                            Label("脚本", systemImage: "scroll")
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showScriptsDrawer) {
+                if let session = activeSession {
+                    TerminalScriptDrawerSheet(appState: appState, session: session)
+                }
+            }
         }
     }
 }

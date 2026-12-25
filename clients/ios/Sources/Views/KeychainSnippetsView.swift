@@ -6,7 +6,6 @@ struct KeychainSnippetsView: View {
 
     @State private var showAddKey = false
     @State private var showAddSnippet = false
-    @State private var showAddScript = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -23,8 +22,7 @@ struct KeychainSnippetsView: View {
                         .swipeActions {
                             Button(role: .destructive) {
                                 do {
-                                    try appState.vault?.deleteEntity(id: key.id)
-                                    appState.refreshAll()
+                                    try appState.deleteEntity(id: key.id)
                                 } catch {
                                     errorMessage = error.localizedDescription
                                 }
@@ -59,44 +57,7 @@ struct KeychainSnippetsView: View {
                         .swipeActions {
                             Button(role: .destructive) {
                                 do {
-                                    try appState.vault?.deleteEntity(id: snip.id)
-                                    appState.refreshAll()
-                                } catch {
-                                    errorMessage = error.localizedDescription
-                                }
-                            } label: { Label("删除", systemImage: "trash") }
-                        }
-                    }
-                }
-
-                Section("脚本 (Scripts)") {
-                    ForEach(appState.scripts) { script in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(script.data.label).font(.body.weight(.medium))
-                                Text("\(script.data.language) · \(script.data.content)")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button("执行") {
-                                if let active = appState.sessions.first(where: { $0.id == appState.activeSessionId }) {
-                                    let normalized = script.data.content
-                                        .replacingOccurrences(of: "\r\n", with: "\r")
-                                        .replacingOccurrences(of: "\n", with: "\r")
-                                    active.sendUTF8(normalized + "\r")
-                                    onRunSnippet()
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                do {
-                                    try appState.vault?.deleteEntity(id: script.id)
-                                    appState.refreshAll()
+                                    try appState.deleteEntity(id: snip.id)
                                 } catch {
                                     errorMessage = error.localizedDescription
                                 }
@@ -110,12 +71,10 @@ struct KeychainSnippetsView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button("+ 密钥") { showAddKey = true }
                     Button("+ 片段") { showAddSnippet = true }
-                    Button("+ 脚本") { showAddScript = true }
                 }
             }
             .sheet(isPresented: $showAddKey) { AddKeySheet(appState: appState) }
             .sheet(isPresented: $showAddSnippet) { AddSnippetSheet(appState: appState) }
-            .sheet(isPresented: $showAddScript) { AddScriptSheet(appState: appState) }
             .alert("操作失败", isPresented: Binding(
                 get: { errorMessage != nil },
                 set: { if !$0 { errorMessage = nil } }
@@ -161,8 +120,7 @@ private struct AddKeySheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         do {
-                            _ = try appState.vault?.putSshKey(label: label, keyType: keyType, privateKeyPem: pem, passphrase: passphrase)
-                            appState.refreshAll()
+                            try appState.saveSshKey(label: label, keyType: keyType, privateKeyPem: pem, passphrase: passphrase)
                             dismiss()
                         } catch {
                             errorMessage = error.localizedDescription
@@ -200,64 +158,13 @@ private struct AddSnippetSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         do {
-                            _ = try appState.vault?.putSnippet(.init(label: label, category: "General", command: command))
-                            appState.refreshAll()
+                            try appState.saveSnippet(.init(label: label, category: "General", command: command))
                             dismiss()
                         } catch {
                             errorMessage = error.localizedDescription
                         }
                     }
                     .disabled(label.isEmpty || command.isEmpty)
-                }
-            }
-        }
-    }
-}
-
-private struct AddScriptSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var appState: AppState
-    @State private var label = ""
-    @State private var language = "bash"
-    @State private var content = ""
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                TextField("脚本名称", text: $label)
-                Picker("语言", selection: $language) {
-                    Text("Bash").tag("bash")
-                    Text("Shell (sh)").tag("sh")
-                    Text("Python").tag("python")
-                }
-                TextEditor(text: $content)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 140)
-                if let errorMessage {
-                    Text(errorMessage).foregroundStyle(.red).font(.footnote)
-                }
-            }
-            .navigationTitle("新增脚本")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        do {
-                            _ = try appState.vault?.putScript(.init(
-                                label: label,
-                                category: "General",
-                                language: language,
-                                content: content
-                            ))
-                            appState.refreshAll()
-                            dismiss()
-                        } catch {
-                            errorMessage = error.localizedDescription
-                        }
-                    }
-                    .disabled(label.isEmpty || content.isEmpty)
                 }
             }
         }

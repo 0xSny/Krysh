@@ -53,6 +53,7 @@ public:
                                         const QString& masterPassword,
                                         bool rememberWithDpapi);
     Q_INVOKABLE void logout();
+    Q_INVOKABLE void disconnectAccount();
     Q_INVOKABLE void syncNow();
 
     /// Changes the master password. When the vault is linked to a cloud account the server is
@@ -77,6 +78,10 @@ private:
     void handleUnauthorized();
     void finishSyncCycle(const QString& summary);
     void failSync(const QString& status, const QString& error);
+    void onVaultStateChanged();
+    void scheduleAutoSync();
+    void triggerAutoSyncNow();
+    void scheduleAutoLoginRetry();
     void markLinked();
     /// The cloud account this vault is linked to (see cloudLinked); false if none.
     bool linkedAccount(QString* url, QString* user) const;
@@ -108,6 +113,11 @@ private:
     QByteArray sse_buffer_;
     QTimer sse_reconnect_timer_;
     int sse_backoff_ms_ = 2000;
+    QTimer auto_sync_debounce_timer_;
+    QTimer auto_login_retry_timer_;
+    int auto_login_backoff_ms_ = 5000;
+    QTimer periodic_sync_timer_;
+    bool reauth_attempted_ = false;
 
     std::uint64_t auth_gen_ = 0;
     bool pending_resync_ = false;

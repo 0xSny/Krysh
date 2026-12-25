@@ -356,6 +356,7 @@ bool VaultController::saveHost(const QVariantMap& hostMap) {
         refreshGroups();
     }
     refreshHosts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -401,6 +402,7 @@ bool VaultController::setHostPinned(const QString& hostId, bool pinned) {
         return false;
     }
     refreshHosts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -450,6 +452,7 @@ bool VaultController::deleteHost(const QString& hostId) {
         return false;
     }
     refreshHosts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -484,6 +487,7 @@ bool VaultController::bindHostToSshKey(const QString& hostId, const QString& ssh
         return false;
     }
     refreshHosts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -557,6 +561,7 @@ bool VaultController::saveSshKey(const QVariantMap& keyMap) {
         return false;
     }
     refreshSshKeys();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -568,6 +573,7 @@ bool VaultController::deleteSshKey(const QString& keyId) {
         return false;
     }
     refreshSshKeys();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -629,6 +635,7 @@ bool VaultController::deleteKnownHost(const QString& knownHostId) {
         return false;
     }
     refreshKnownHosts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -652,6 +659,7 @@ bool VaultController::trustHostKey(const QString& host,
         return false;
     }
     refreshKnownHosts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -702,6 +710,7 @@ bool VaultController::saveSnippet(const QVariantMap& snippetMap) {
         return false;
     }
     refreshSnippets();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -713,6 +722,7 @@ bool VaultController::deleteSnippet(const QString& snippetId) {
         return false;
     }
     refreshSnippets();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -759,6 +769,7 @@ bool VaultController::saveScript(const QVariantMap& scriptMap) {
         return false;
     }
     refreshScripts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -770,6 +781,7 @@ bool VaultController::deleteScript(const QString& scriptId) {
         return false;
     }
     refreshScripts();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -827,6 +839,9 @@ QVariantMap VaultController::importVaultBundleFromFile(const QUrl& fileUrl) {
     }
 
     refreshAll();
+    if (stats->inserted + stats->updated + stats->conflicts > 0) {
+        emit vaultDataMutated();
+    }
     out.insert(QStringLiteral("ok"), true);
     out.insert(QStringLiteral("inserted"), static_cast<qint64>(stats->inserted));
     out.insert(QStringLiteral("updated"), static_cast<qint64>(stats->updated));
@@ -1042,6 +1057,7 @@ bool VaultController::savePortForward(const QVariantMap& pfMap) {
         return false;
     }
     refreshPortForwards();
+    emit vaultDataMutated();
     return true;
 }
 
@@ -1053,6 +1069,7 @@ bool VaultController::deletePortForward(const QString& pfId) {
         return false;
     }
     refreshPortForwards();
+    emit vaultDataMutated();
     return true;
 }
 

@@ -31,6 +31,7 @@ final class TerminalSessionModel: Identifiable {
     var damageTick: UInt64 = 0
     var userDisconnected: Bool = false
     var authOrHostKeyFailed: Bool = false
+    var pendingScript: ScriptRecord?
 
     @ObservationIgnored nonisolated(unsafe) fileprivate var termPtr: OpaquePointer?
     @ObservationIgnored nonisolated(unsafe) fileprivate var callbackBoxPtr: UnsafeMutableRawPointer?
@@ -129,15 +130,36 @@ final class AppState {
     var pendingRecoveryKey: String?
 
     var lastError: String?
-    var syncStatus: String = "未同步"
+    var syncStatus: String = "未开启云同步"
     var isSyncing: Bool = false
     var serverURL: String = UserDefaults.standard.string(forKey: "sync.serverURL") ?? ""
     var syncUsername: String = UserDefaults.standard.string(forKey: "sync.username") ?? ""
+    var linkedVaultId: String = UserDefaults.standard.string(forKey: "sync.linkedVaultId") ?? ""
+    var remotePasswordChanged: Bool = false
     var syncToken: String = ""
 
     private var lastAuthServerURL: String = ""
     private var lastAuthUsername: String = ""
     private let syncClient = CloudSyncClient()
+    private var autoSyncDebounceTask: Task<Void, Never>?
+    private var periodicSyncTask: Task<Void, Never>?
+    private var pendingResync: Bool = false
+    private var lastSyncCompletedAt: Date = .distantPast
+
+    var isCloudLinked: Bool {
+        guard let v = vault else { return false }
+        let u = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let n = syncUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty, !n.isEmpty else { return false }
+        return linkedVaultId.isEmpty || linkedVaultId == v.vaultId
+    }
+
+    var activeConnectedSession: TerminalSessionModel? {
+        if let id = activeSessionId, let active = sessions.first(where: { $0.id == id }), active.isConnected {
+            return active
+        }
+        return sessions.first(where: { $0.isConnected })
+    }
 
     var vaultDirectory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -210,6 +232,9 @@ final class AppState {
             syncToken = tok
             lastAuthServerURL = trimmedURL
             lastAuthUsername = trimmedUser
+            linkedVaultId = restoredVault.vaultId
+            remotePasswordChanged = false
+            UserDefaults.standard.set(restoredVault.vaultId, forKey: "sync.linkedVaultId")
             if saveFaceID {
                 _ = KeychainStore.saveMasterPassword(masterPassword)
             } else {
@@ -221,6 +246,7 @@ final class AppState {
                 lastError = syncStatus
                 return false
             }
+            startPeriodicSync()
             return true
         } catch {
             if !hadExistingVault && vault == nil {
@@ -245,6 +271,8 @@ final class AppState {
                 }
             }
             refreshAll()
+            scheduleAutoSync(immediate: true)
+            startPeriodicSync()
             return true
         } catch {
             lastError = error.localizedDescription
@@ -264,6 +292,8 @@ final class AppState {
         do {
             vault = try KryshVaultHandle.openWithRecovery(dir: vaultDirectory, recoveryKey: rk)
             refreshAll()
+            scheduleAutoSync(immediate: true)
+            startPeriodicSync()
             return true
         } catch {
             lastError = error.localizedDescription
@@ -276,6 +306,11 @@ final class AppState {
     }
 
     func lockVault() {
+        autoSyncDebounceTask?.cancel()
+        autoSyncDebounceTask = nil
+        stopPeriodicSync()
+        pendingResync = false
+        remotePasswordChanged = false
         if let active = pendingChallenge {
             pendingChallenge = nil
             active.continuation.resume(returning: false)
@@ -323,32 +358,156 @@ final class AppState {
 
     func refreshAll() {
         guard let v = vault else { return }
-        do {
-            hosts = try v.listHosts()
-            sshKeys = try v.listSshKeys()
-            snippets = try v.listSnippets()
-            scripts = try v.listScripts()
-            knownHosts = try v.listKnownHosts()
-        } catch {
-            lastError = error.localizedDescription
+        var firstError: String?
+        do { hosts = try v.listHosts() } catch { firstError = firstError ?? error.localizedDescription }
+        do { sshKeys = try v.listSshKeys() } catch { firstError = firstError ?? error.localizedDescription }
+        do { snippets = try v.listSnippets() } catch { firstError = firstError ?? error.localizedDescription }
+        do { scripts = try v.listScripts() } catch { firstError = firstError ?? error.localizedDescription }
+        do { knownHosts = try v.listKnownHosts() } catch { firstError = firstError ?? error.localizedDescription }
+        if let firstError {
+            lastError = firstError
         }
     }
 
-    func connectHost(_ host: HostRecord) {
+    func saveHost(_ payload: HostRecord.DataPayload, existingId: String? = nil) throws {
+        guard let v = vault else { return }
+        _ = try v.putHost(payload, existingId: existingId)
+        refreshAll()
+        scheduleAutoSync()
+    }
+
+    func deleteEntity(id: String) throws {
+        guard let v = vault else { return }
+        try v.deleteEntity(id: id)
+        refreshAll()
+        scheduleAutoSync()
+    }
+
+    func saveSshKey(label: String, keyType: String, privateKeyPem: String, passphrase: String?) throws {
+        guard let v = vault else { return }
+        _ = try v.putSshKey(label: label, keyType: keyType, privateKeyPem: privateKeyPem, passphrase: passphrase)
+        refreshAll()
+        scheduleAutoSync()
+    }
+
+    func saveSnippet(_ payload: SnippetRecord.DataPayload, existingId: String? = nil) throws {
+        guard let v = vault else { return }
+        _ = try v.putSnippet(payload, existingId: existingId)
+        refreshAll()
+        scheduleAutoSync()
+    }
+
+    func saveScript(_ payload: ScriptRecord.DataPayload, existingId: String? = nil) throws {
+        guard let v = vault else { return }
+        _ = try v.putScript(payload, existingId: existingId)
+        refreshAll()
+        scheduleAutoSync()
+    }
+
+    func importBundleJSON(_ json: String) throws -> ImportStatsResult? {
+        guard let v = vault else { return nil }
+        let stats = try v.importBundleJSON(json)
+        refreshAll()
+        if stats.inserted + stats.updated + stats.conflicts > 0 {
+            scheduleAutoSync()
+        }
+        return stats
+    }
+
+    func connectHost(_ host: HostRecord, pendingScript: ScriptRecord? = nil) {
         let subtitle = "\(host.data.username)@\(host.data.hostname):\(host.data.port)"
         let session = TerminalSessionModel(hostId: host.id, title: host.data.label, subtitle: subtitle)
+        session.pendingScript = pendingScript
         sessions.append(session)
         activeSessionId = session.id
         startSessionConnection(session)
     }
 
+    static func buildScriptTerminalPayload(content: String, interpreter: String) -> String {
+        var normalized = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return ""
+        }
+
+        let isSingleLine = !trimmed.contains("\n")
+        let isPython = (interpreter == "/usr/bin/env python3" || interpreter == "python3")
+        let isPowerShell = (interpreter == "powershell")
+
+        if isPowerShell {
+            if isSingleLine {
+                return trimmed + "\r"
+            }
+            let b64 = Data(normalized.utf8).base64EncodedString()
+            return "Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\(b64)')))\r"
+        }
+
+        if isSingleLine && !trimmed.hasPrefix("#!") && !isPython {
+            return trimmed + "\r"
+        }
+
+        if !normalized.hasSuffix("\n") {
+            normalized.append("\n")
+        }
+        let b64 = Data(normalized.utf8).base64EncodedString()
+
+        let runner: String
+        if interpreter == "/bin/sh" {
+            runner = "sh \"$_k\""
+        } else if isPython {
+            runner = "python3 \"$_k\""
+        } else if interpreter == "auto" {
+            runner = "_i=$(head -n 1 \"$_k\" | sed -n \"s/^#![[:space:]]*//p\"); if [ -n \"$_i\" ]; then $_i \"$_k\"; else sh \"$_k\"; fi"
+        } else {
+            runner = "if command -v bash >/dev/null 2>&1; then bash \"$_k\"; else sh \"$_k\"; fi"
+        }
+
+        if b64.count <= 2800 {
+            return " sh -c '_k=$(mktemp) && trap \"rm -f \\\"\\$_k\\\"\" EXIT INT TERM HUP && printf \"%s\" \"\(b64)\" | { base64 -d 2>/dev/null || base64 -D; } > \"$_k\" && \(runner)'\r"
+        }
+
+        var wrapped = ""
+        wrapped.reserveCapacity(b64.count + b64.count / 76 + 16)
+        var idx = b64.startIndex
+        var first = true
+        while idx < b64.endIndex {
+            let end = b64.index(idx, offsetBy: 76, limitedBy: b64.endIndex) ?? b64.endIndex
+            if !first {
+                wrapped.append("\r")
+            }
+            wrapped.append(contentsOf: b64[idx..<end])
+            first = false
+            idx = end
+        }
+        return " sh -c '_k=$(mktemp) && trap \"rm -f \\\"\\$_k\\\"\" EXIT INT TERM HUP && { base64 -d 2>/dev/null || base64 -D; } > \"$_k\" <<'\\''__KRYSH_EOF__'\\''\r\(wrapped)\r__KRYSH_EOF__\r\(runner)'\r"
+    }
+
+    func runScript(_ script: ScriptRecord, in session: TerminalSessionModel) {
+        let payload = Self.buildScriptTerminalPayload(content: script.data.content, interpreter: script.data.interpreter)
+        guard !payload.isEmpty else { return }
+        session.sendUTF8(payload)
+    }
+
     /// Preserves terminal screen buffer across iOS background suspension;
-    /// silently reconnects disconnected/error sessions when returning to foreground.
+    /// silently reconnects disconnected/error sessions and triggers silent sync when returning to foreground.
     func handleScenePhase(_ phase: ScenePhase) {
-        if phase == .active {
+        switch phase {
+        case .active:
             for s in sessions where (s.stateCode == 0 || s.stateCode == 7) && !s.userDisconnected && !s.authOrHostKeyFailed {
                 startSessionConnection(s)
             }
+            if isUnlocked && isCloudLinked && !remotePasswordChanged {
+                startPeriodicSync()
+                if Date().timeIntervalSince(lastSyncCompletedAt) > 3 {
+                    scheduleAutoSync(immediate: true)
+                }
+            }
+        case .background, .inactive:
+            stopPeriodicSync()
+        @unknown default:
+            break
         }
     }
 
@@ -376,6 +535,14 @@ final class AppState {
                 sess.statusText = AppState.statusLabel(Int(st))
                 if let errMsg, errMsg.contains("Host key") || errMsg.contains("authentication") || errMsg.contains("auth") {
                     sess.authOrHostKeyFailed = true
+                }
+                if Int(st) == 5, let pending = sess.pendingScript {
+                    sess.pendingScript = nil
+                    Task { @MainActor [weak self, weak sess] in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard let self, let sess, sess.isConnected else { return }
+                        self.runScript(pending, in: sess)
+                    }
                 }
             }
         }
@@ -488,11 +655,71 @@ final class AppState {
                 publicKeyB64: ch.publicKeyB64
             )
             refreshAll()
+            scheduleAutoSync()
         }
         if !accept {
             sessions.first(where: { $0.id == ch.sessionId })?.authOrHostKeyFailed = true
         }
         ch.continuation.resume(returning: accept)
+    }
+
+    func scheduleAutoSync(immediate: Bool = false) {
+        guard isCloudLinked, let v = vault, !v.authHashHex.isEmpty, !remotePasswordChanged else {
+            return
+        }
+        if isSyncing {
+            pendingResync = true
+            return
+        }
+        autoSyncDebounceTask?.cancel()
+        autoSyncDebounceTask = Task { @MainActor [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(800))
+            }
+            guard !Task.isCancelled, let self, self.isCloudLinked, !self.remotePasswordChanged else {
+                return
+            }
+            await self.syncWithServer(register: false)
+        }
+    }
+
+    func startPeriodicSync() {
+        stopPeriodicSync()
+        guard isUnlocked, isCloudLinked, !remotePasswordChanged else { return }
+        periodicSyncTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, let self, self.isUnlocked, self.isCloudLinked, !self.remotePasswordChanged else {
+                    break
+                }
+                if !self.isSyncing {
+                    await self.syncWithServer(register: false)
+                }
+            }
+        }
+    }
+
+    func stopPeriodicSync() {
+        periodicSyncTask?.cancel()
+        periodicSyncTask = nil
+    }
+
+    func disconnectCloudAccount() {
+        autoSyncDebounceTask?.cancel()
+        autoSyncDebounceTask = nil
+        stopPeriodicSync()
+        pendingResync = false
+        remotePasswordChanged = false
+        syncToken = ""
+        lastAuthServerURL = ""
+        lastAuthUsername = ""
+        linkedVaultId = ""
+        serverURL = ""
+        syncUsername = ""
+        UserDefaults.standard.removeObject(forKey: "sync.linkedVaultId")
+        UserDefaults.standard.removeObject(forKey: "sync.serverURL")
+        UserDefaults.standard.removeObject(forKey: "sync.username")
+        syncStatus = "未开启云同步"
     }
 
     @discardableResult
@@ -504,7 +731,13 @@ final class AppState {
             return false
         }
         isSyncing = true
-        defer { isSyncing = false }
+        defer {
+            isSyncing = false
+            if pendingResync && !remotePasswordChanged && self.vault != nil && isCloudLinked {
+                pendingResync = false
+                scheduleAutoSync(immediate: true)
+            }
+        }
 
         let trimmedURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedUser = syncUsername.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -515,76 +748,115 @@ final class AppState {
         if register || trimmedURL != lastAuthServerURL || trimmedUser != lastAuthUsername {
             syncToken = ""
         }
-        syncStatus = "同步中..."
-        do {
-            let deviceId = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
-            if syncToken.isEmpty {
-                syncToken = try await syncClient.authenticate(
-                    serverURL: trimmedURL,
-                    username: trimmedUser,
-                    authHashHex: authHex,
-                    deviceId: deviceId,
-                    register: register
-                )
+        syncStatus = "后台同步中..."
+
+        var reauthAttempted = false
+        while true {
+            let usedExistingToken = !syncToken.isEmpty
+            do {
+                let deviceId = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+                if syncToken.isEmpty {
+                    syncToken = try await syncClient.authenticate(
+                        serverURL: trimmedURL,
+                        username: trimmedUser,
+                        authHashHex: authHex,
+                        deviceId: deviceId,
+                        register: register && !reauthAttempted
+                    )
+                    guard self.vault === v else { return false }
+                    lastAuthServerURL = trimmedURL
+                    lastAuthUsername = trimmedUser
+                    linkedVaultId = v.vaultId
+                    remotePasswordChanged = false
+                    UserDefaults.standard.set(v.vaultId, forKey: "sync.linkedVaultId")
+                }
+
+                let hdr = try v.headerJSON()
+                try await syncClient.putHeader(serverURL: trimmedURL, token: syncToken, vaultId: v.vaultId, headerJSON: hdr)
                 guard self.vault === v else { return false }
-                lastAuthServerURL = trimmedURL
-                lastAuthUsername = trimmedUser
-            }
-            let hdr = try v.headerJSON()
-            try await syncClient.putHeader(serverURL: serverURL, token: syncToken, vaultId: v.vaultId, headerJSON: hdr)
-            guard self.vault === v else { return false }
 
-            let cursor = try v.syncCursor()
-            let pulled = try await syncClient.pull(serverURL: serverURL, token: syncToken, vaultId: v.vaultId, cursor: cursor)
-            guard self.vault === v else { return false }
-            if pulled.recordsJSON != "[]" {
-                _ = try v.applyRemoteRecordsJSON(pulled.recordsJSON)
-            }
-            try v.markRecordsSynced(idVersions: [], cursor: pulled.nextCursor)
+                let cursor = try v.syncCursor()
+                let pulled = try await syncClient.pull(serverURL: trimmedURL, token: syncToken, vaultId: v.vaultId, cursor: cursor)
+                guard self.vault === v else { return false }
+                if pulled.recordsJSON != "[]" {
+                    _ = try v.applyRemoteRecordsJSON(pulled.recordsJSON)
+                }
+                try v.markRecordsSynced(idVersions: [], cursor: pulled.nextCursor)
 
-            let dirtyJSON = try v.listDirtyRecordsJSON()
-            if dirtyJSON != "[]" {
-                var versionMap: [String: UInt64] = [:]
-                if let dirtyArr = try? JSONSerialization.jsonObject(with: Data(dirtyJSON.utf8)) as? [[String: Any]] {
-                    for item in dirtyArr {
-                        if let rid = item["id"] as? String, let rver = item["version"] as? UInt64 {
-                            versionMap[rid] = rver
+                var latestPullCursor = pulled.nextCursor
+                var lastPushCursor = ""
+                var conflictRetries = 0
+                while true {
+                    let dirtyJSON = try v.listDirtyRecordsJSON()
+                    if dirtyJSON == "[]" {
+                        break
+                    }
+                    var versionMap: [String: UInt64] = [:]
+                    if let dirtyArr = try? JSONSerialization.jsonObject(with: Data(dirtyJSON.utf8)) as? [[String: Any]] {
+                        for item in dirtyArr {
+                            if let rid = item["id"] as? String,
+                               let rver = (item["version"] as? NSNumber)?.uint64Value {
+                                versionMap[rid] = rver
+                            }
                         }
                     }
+                    let pushed = try await syncClient.push(serverURL: trimmedURL, token: syncToken, vaultId: v.vaultId, recordsJSON: dirtyJSON)
+                    guard self.vault === v else { return false }
+                    let idVers: [(id: String, version: UInt64)] = pushed.acceptedIds.compactMap { id in
+                        guard let ver = versionMap[id] else { return nil }
+                        return (id, ver)
+                    }
+                    // Never advance pull cursor using push's new_cursor to avoid skipping concurrent remote writes.
+                    try v.markRecordsSynced(idVersions: idVers, cursor: "")
+                    if !pushed.newCursor.isEmpty {
+                        lastPushCursor = pushed.newCursor
+                    }
+                    if let srvJSON = pushed.serverRecordsJSON {
+                        _ = try v.applyRemoteRecordsJSON(srvJSON)
+                        if conflictRetries < 2 {
+                            conflictRetries += 1
+                            continue
+                        }
+                    }
+                    break
                 }
-                let pushed = try await syncClient.push(serverURL: serverURL, token: syncToken, vaultId: v.vaultId, recordsJSON: dirtyJSON)
-                guard self.vault === v else { return false }
-                let idVers: [(id: String, version: UInt64)] = pushed.acceptedIds.compactMap { id in
-                    guard let ver = versionMap[id] else { return nil }
-                    return (id, ver)
-                }
-                // Never advance pull cursor using push's new_cursor to avoid skipping concurrent remote writes.
-                try v.markRecordsSynced(idVersions: idVers, cursor: "")
-                if let srvJSON = pushed.serverRecordsJSON {
-                    _ = try v.applyRemoteRecordsJSON(srvJSON)
-                }
-                if !pushed.newCursor.isEmpty && pushed.newCursor != pulled.nextCursor {
-                    let tailPull = try await syncClient.pull(serverURL: serverURL, token: syncToken, vaultId: v.vaultId, cursor: pulled.nextCursor)
+
+                if !lastPushCursor.isEmpty && lastPushCursor != latestPullCursor {
+                    let tailPull = try await syncClient.pull(serverURL: trimmedURL, token: syncToken, vaultId: v.vaultId, cursor: latestPullCursor)
                     guard self.vault === v else { return false }
                     if tailPull.recordsJSON != "[]" {
                         _ = try v.applyRemoteRecordsJSON(tailPull.recordsJSON)
                     }
                     try v.markRecordsSynced(idVersions: [], cursor: tailPull.nextCursor)
+                    latestPullCursor = tailPull.nextCursor
                 }
-                syncStatus = "已同步（上传 \(pushed.acceptedIds.count) 条，冲突 \(pushed.conflicts) 条）"
-            } else {
-                syncStatus = "云端已是最新"
-            }
-            refreshAll()
-            return true
-        } catch {
-            if let syncErr = error as? CloudSyncClient.SyncError,
-               case let .server(msg) = syncErr,
-               msg.contains("401") || msg.contains("invalid or expired token") {
+
+                lastSyncCompletedAt = Date()
+                syncStatus = "云端已自动同步"
+                refreshAll()
+                startPeriodicSync()
+                return true
+            } catch CloudSyncClient.SyncError.unauthorized(let msg) {
                 syncToken = ""
+                if usedExistingToken && !reauthAttempted && !remotePasswordChanged {
+                    reauthAttempted = true
+                    continue
+                }
+                pendingResync = false
+                syncStatus = "同步认证失败：\(msg)"
+                return false
+            } catch CloudSyncClient.SyncError.conflict(let msg) {
+                syncToken = ""
+                remotePasswordChanged = true
+                pendingResync = false
+                stopPeriodicSync()
+                syncStatus = "主密码已在其他设备修改（\(msg)），请锁定后用新主密码重新恢复"
+                return false
+            } catch {
+                pendingResync = false
+                syncStatus = "同步失败：\(error.localizedDescription)"
+                return false
             }
-            syncStatus = "同步失败：\(error.localizedDescription)"
-            return false
         }
     }
 

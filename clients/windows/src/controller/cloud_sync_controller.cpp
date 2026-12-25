@@ -89,13 +89,24 @@ CloudSyncController::CloudSyncController(VaultController* vault, QObject* parent
     : QObject(parent), vault_(vault) {
     loadConfig();
     if (vault_) {
-        // cloudLinked depends on which vault is unlocked.
-        connect(vault_, &VaultController::stateChanged, this, &CloudSyncController::configChanged);
+        connect(vault_, &VaultController::stateChanged, this, &CloudSyncController::onVaultStateChanged);
+        connect(vault_, &VaultController::vaultDataMutated, this, &CloudSyncController::scheduleAutoSync);
     }
     sse_reconnect_timer_.setSingleShot(true);
     connect(&sse_reconnect_timer_, &QTimer::timeout, this, [this]() {
         if (loggedIn()) {
             startSseStream();
+        }
+    });
+    auto_sync_debounce_timer_.setSingleShot(true);
+    auto_sync_debounce_timer_.setInterval(800);
+    connect(&auto_sync_debounce_timer_, &QTimer::timeout, this, &CloudSyncController::triggerAutoSyncNow);
+    auto_login_retry_timer_.setSingleShot(true);
+    connect(&auto_login_retry_timer_, &QTimer::timeout, this, &CloudSyncController::triggerAutoSyncNow);
+    periodic_sync_timer_.setInterval(5 * 60 * 1000);
+    connect(&periodic_sync_timer_, &QTimer::timeout, this, [this]() {
+        if (loggedIn() && !syncing_ && !changing_password_ && vault_ && vault_->store()) {
+            syncNow();
         }
     });
 }
@@ -131,22 +142,114 @@ void CloudSyncController::handleUnauthorized() {
     stopSseStream();
     token_.clear();
     syncing_ = false;
-    pending_resync_ = false;
     conflict_retry_count_ = 0;
+
+    QString linkedUrl;
+    QString linkedUser;
+    if (!reauth_attempted_ && vault_ && vault_->store() &&
+        !vault_->store()->sync_auth_hash().empty() && !remote_password_changed_ &&
+        linkedAccount(&linkedUrl, &linkedUser) && !linkedUser.isEmpty() &&
+        is_secure_or_local_url(linkedUrl)) {
+        reauth_attempted_ = true;
+        pending_resync_ = false;
+        last_error_.clear();
+        status_text_ = QStringLiteral("正在重新连接云端...");
+        emit stateChanged();
+        authenticate(false, linkedUrl, linkedUser);
+        return;
+    }
+
+    periodic_sync_timer_.stop();
+    pending_resync_ = false;
     last_error_ = QStringLiteral("云端登录已过期，请重新登录");
     status_text_ = QStringLiteral("登录已过期");
     emit stateChanged();
 }
 
-void CloudSyncController::finishSyncCycle(const QString& summary) {
+void CloudSyncController::finishSyncCycle(const QString& /*summary*/) {
     syncing_ = false;
     conflict_retry_count_ = 0;
-    status_text_ = QStringLiteral("云端已同步");
+    reauth_attempted_ = false;
+    auto_login_backoff_ms_ = 5000;
+    last_error_.clear();
+    status_text_ = QStringLiteral("云端已自动同步");
+    if (loggedIn() && !periodic_sync_timer_.isActive()) {
+        periodic_sync_timer_.start();
+    }
     emit stateChanged();
-    emit syncCompleted(summary);
     if (pending_resync_ && loggedIn() && vault_ && vault_->store()) {
         pending_resync_ = false;
         syncNow();
+    }
+}
+
+void CloudSyncController::onVaultStateChanged() {
+    emit configChanged();
+    if (!vault_ || !vault_->store()) {
+        auto_sync_debounce_timer_.stop();
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.stop();
+        return;
+    }
+    if (cloudLinked() && !loggedIn() && !syncing_ && !changing_password_ &&
+        !remote_password_changed_ && !vault_->store()->sync_auth_hash().empty()) {
+        QString linkedUrl;
+        QString linkedUser;
+        if (linkedAccount(&linkedUrl, &linkedUser) && !linkedUser.isEmpty() &&
+            is_secure_or_local_url(linkedUrl)) {
+            if (server_url_ != normalize_base_url(linkedUrl)) {
+                setServerUrl(linkedUrl);
+            }
+            if (username_ != linkedUser.trimmed()) {
+                setUsername(linkedUser);
+            }
+            authenticate(false, linkedUrl, linkedUser);
+        }
+    }
+}
+
+void CloudSyncController::scheduleAutoSync() {
+    if (!vault_ || !vault_->store() || changing_password_ || remote_password_changed_) {
+        return;
+    }
+    if (!loggedIn() && !cloudLinked()) {
+        return;
+    }
+    if (syncing_) {
+        pending_resync_ = true;
+        return;
+    }
+    auto_sync_debounce_timer_.start();
+}
+
+void CloudSyncController::triggerAutoSyncNow() {
+    if (!vault_ || !vault_->store() || changing_password_ || remote_password_changed_) {
+        return;
+    }
+    if (syncing_) {
+        pending_resync_ = true;
+        return;
+    }
+    if (loggedIn()) {
+        syncNow();
+        return;
+    }
+    QString linkedUrl;
+    QString linkedUser;
+    if (linkedAccount(&linkedUrl, &linkedUser) && !vault_->store()->sync_auth_hash().empty() &&
+        !linkedUser.isEmpty() && is_secure_or_local_url(linkedUrl)) {
+        authenticate(false, linkedUrl, linkedUser);
+    }
+}
+
+void CloudSyncController::scheduleAutoLoginRetry() {
+    auto_login_retry_timer_.start(auto_login_backoff_ms_);
+    if (auto_login_backoff_ms_ < 15000) {
+        auto_login_backoff_ms_ = 15000;
+    } else if (auto_login_backoff_ms_ < 30000) {
+        auto_login_backoff_ms_ = 30000;
+    } else {
+        auto_login_backoff_ms_ = 60000;
     }
 }
 
@@ -236,6 +339,9 @@ void CloudSyncController::markRemotePasswordChanged() {
     ++auth_gen_;
     abortInflightReplies();
     sse_reconnect_timer_.stop();
+    auto_sync_debounce_timer_.stop();
+    auto_login_retry_timer_.stop();
+    periodic_sync_timer_.stop();
     stopSseStream();
     token_.clear();
     pending_resync_ = false;
@@ -416,6 +522,10 @@ void CloudSyncController::restoreFromCloud(const QString& serverUrl,
         }
         token_ = tok;
         remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.start();
         markLinked();
         status_text_ = QStringLiteral("已恢复，正在拉取同步数据...");
         emit stateChanged();
@@ -462,6 +572,10 @@ void CloudSyncController::adoptRemotePassword(const QString& serverUrl,
         }
         token_ = tok;
         remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.start();
         markLinked();
         status_text_ = QStringLiteral("本机主密码已更新，正在同步...");
         emit stateChanged();
@@ -602,6 +716,10 @@ void CloudSyncController::changeMasterPassword(const QString& currentPassword,
         }
         token_ = tok;
         remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        periodic_sync_timer_.start();
         markLinked();
         finishPasswordChange(true, QStringLiteral("主密码已修改，云端凭据已同步更新；其他设备需输入新主密码后才能继续同步"));
         syncNow();
@@ -612,13 +730,30 @@ void CloudSyncController::logout() {
     ++auth_gen_;
     abortInflightReplies();
     sse_reconnect_timer_.stop();
+    auto_sync_debounce_timer_.stop();
+    auto_login_retry_timer_.stop();
+    periodic_sync_timer_.stop();
     stopSseStream();
     token_.clear();
     syncing_ = false;
     pending_resync_ = false;
     conflict_retry_count_ = 0;
-    status_text_ = QStringLiteral("已退出云端会话");
+    reauth_attempted_ = false;
+    remote_password_changed_ = false;
+    status_text_ = QStringLiteral("已断开云端会话");
     last_error_.clear();
+    emit stateChanged();
+}
+
+void CloudSyncController::disconnectAccount() {
+    logout();
+    QSettings settings(QStringLiteral("Krysh"), QStringLiteral("Krysh"));
+    settings.remove(QStringLiteral("sync/linkedVaultId"));
+    settings.remove(QStringLiteral("sync/linkedServerUrl"));
+    settings.remove(QStringLiteral("sync/linkedUsername"));
+    status_text_ = QStringLiteral("未开启云同步");
+    last_error_.clear();
+    emit configChanged();
     emit stateChanged();
 }
 
@@ -678,7 +813,12 @@ void CloudSyncController::authenticate(bool isRegister, const QString& url, cons
             failSync(QStringLiteral("认证失败"), extract_reply_error(reply, raw));
             // A rejected login may mean the master password was changed on another device.
             if (!isRegister && httpCode == 401) {
+                auto_login_retry_timer_.stop();
+                periodic_sync_timer_.stop();
                 probeRemotePasswordChange(gen);
+            } else if (!isRegister && (httpCode == 0 || httpCode >= 500) &&
+                       cloudLinked() && !remote_password_changed_) {
+                scheduleAutoLoginRetry();
             }
             return;
         }
@@ -691,8 +831,14 @@ void CloudSyncController::authenticate(bool isRegister, const QString& url, cons
             return;
         }
         remote_password_changed_ = false;
+        reauth_attempted_ = false;
+        auto_login_backoff_ms_ = 5000;
+        auto_login_retry_timer_.stop();
+        if (!periodic_sync_timer_.isActive()) {
+            periodic_sync_timer_.start();
+        }
         markLinked();
-        status_text_ = QStringLiteral("已登录，正在同步...");
+        status_text_ = QStringLiteral("已连接，正在同步...");
         emit stateChanged();
         uploadHeaderThenSync();
     });
@@ -756,6 +902,7 @@ void CloudSyncController::uploadHeaderThenSync() {
         }
         if (reply->error() != QNetworkReply::NoError) {
             syncing_ = false;
+            pending_resync_ = false;
             last_error_ = extract_reply_error(reply, raw);
             status_text_ = QStringLiteral("同步头部失败");
             emit stateChanged();
@@ -800,6 +947,7 @@ void CloudSyncController::pullFromServer(bool pushAfter) {
         }
         if (reply->error() != QNetworkReply::NoError) {
             syncing_ = false;
+            pending_resync_ = false;
             last_error_ = extract_reply_error(reply, raw);
             status_text_ = QStringLiteral("拉取失败");
             emit stateChanged();
@@ -955,6 +1103,7 @@ void CloudSyncController::pushDirtyToServer() {
         if ((reply->error() != QNetworkReply::NoError && httpCode != 409) ||
             (httpCode != 200 && httpCode != 409)) {
             syncing_ = false;
+            pending_resync_ = false;
             last_error_ = extract_reply_error(reply, raw);
             status_text_ = QStringLiteral("上传失败");
             emit stateChanged();

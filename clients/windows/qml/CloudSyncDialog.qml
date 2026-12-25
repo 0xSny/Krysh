@@ -5,6 +5,7 @@ import QtQuick.Layouts
 GlassDialog {
     id: root
     required property var cloudSyncController
+    readonly property bool accountActive: cloudSyncController.loggedIn || cloudSyncController.cloudLinked
     // Forms must not vanish (with their input) on a stray click outside the card.
     closePolicy: Popup.CloseOnEscape
     onEntering: if (urlField.visible && urlField.text === "") urlField.forceActiveFocus()
@@ -31,7 +32,7 @@ GlassDialog {
         Text {
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
-            text: "本地使用 Master Key 派生独立的同步鉴权哈希，所有主机、私钥与命令片段均以 XChaCha20-Poly1305 密文形态上传，服务端不接触明文与主密码。"
+            text: "绑定同步账号后，所有主机、私钥、脚本与命令片段会在后台静默以 XChaCha20-Poly1305 密文自动双向同步，服务端不接触明文与主密码。"
             font.family: Theme.fontSans
             font.pixelSize: 12
             color: Theme.textSecondary
@@ -43,7 +44,7 @@ GlassDialog {
             text: cloudSyncController.serverUrl
             placeholderText: "https://sync.example.com"
             font.family: Theme.fontMono
-            enabled: !cloudSyncController.loggedIn
+            enabled: !root.accountActive && !cloudSyncController.syncing
         }
 
         GlassTextField {
@@ -52,7 +53,7 @@ GlassDialog {
             text: cloudSyncController.username
             placeholderText: "用户名"
             font.family: Theme.fontSans
-            enabled: !cloudSyncController.loggedIn
+            enabled: !root.accountActive && !cloudSyncController.syncing
         }
 
         Rectangle {
@@ -60,12 +61,24 @@ GlassDialog {
             height: 32
             radius: Theme.radiusSm
             color: Theme.surfaceHover
-            Text {
+            RowLayout {
                 anchors.centerIn: parent
-                text: cloudSyncController.statusText
-                font.family: Theme.fontSans
-                font.pixelSize: 12
-                color: Theme.textPrimary
+                spacing: 6
+                Rectangle {
+                    visible: root.accountActive
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: cloudSyncController.loggedIn
+                           ? Theme.success
+                           : (cloudSyncController.lastError !== "" ? Theme.danger : Theme.warning)
+                }
+                Text {
+                    text: cloudSyncController.statusText
+                    font.family: Theme.fontSans
+                    font.pixelSize: 12
+                    color: Theme.textPrimary
+                }
             }
         }
 
@@ -109,16 +122,16 @@ GlassDialog {
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            visible: !cloudSyncController.loggedIn && !cloudSyncController.remotePasswordChanged
+            visible: !root.accountActive && !cloudSyncController.remotePasswordChanged
 
             GlassButton {
-                text: "注册并同步"
+                text: "注册并开启自动同步"
                 Layout.fillWidth: true
                 enabled: !cloudSyncController.syncing
                 onClicked: cloudSyncController.registerAndLogin(urlField.text, userField.text)
             }
             GlassButton {
-                text: "登录并同步"
+                text: "登录并开启自动同步"
                 variant: "primary"
                 Layout.fillWidth: true
                 enabled: !cloudSyncController.syncing
@@ -129,19 +142,13 @@ GlassDialog {
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            visible: cloudSyncController.loggedIn
+            visible: root.accountActive && !cloudSyncController.remotePasswordChanged
 
             GlassButton {
-                text: cloudSyncController.syncing ? "同步中..." : "立即增量同步"
-                variant: "primary"
-                Layout.fillWidth: true
-                enabled: !cloudSyncController.syncing
-                onClicked: cloudSyncController.syncNow()
-            }
-            GlassButton {
-                text: "断开云端"
+                text: "断开同步账号"
                 variant: "softDanger"
-                onClicked: cloudSyncController.logout()
+                Layout.fillWidth: true
+                onClicked: cloudSyncController.disconnectAccount()
             }
         }
 

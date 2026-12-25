@@ -43,8 +43,7 @@ struct HostsView: View {
                     .swipeActions {
                         Button(role: .destructive) {
                             do {
-                                try appState.vault?.deleteEntity(id: host.id)
-                                appState.refreshAll()
+                                try appState.deleteEntity(id: host.id)
                             } catch {
                                 appState.lastError = error.localizedDescription
                             }
@@ -142,8 +141,7 @@ private struct AddHostSheet: View {
                             password: authMethod == "password" ? password : nil
                         )
                         do {
-                            _ = try appState.vault?.putHost(payload)
-                            appState.refreshAll()
+                            try appState.saveHost(payload)
                             dismiss()
                         } catch {
                             errorText = error.localizedDescription
