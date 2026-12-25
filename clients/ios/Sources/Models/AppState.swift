@@ -538,10 +538,10 @@ final class AppState {
                 }
                 if Int(st) == 5, let pending = sess.pendingScript {
                     sess.pendingScript = nil
-                    Task { @MainActor [weak self, weak sess] in
+                    Task { @MainActor [weak cbBox, weak sess] in
                         try? await Task.sleep(for: .milliseconds(350))
-                        guard let self, let sess, sess.isConnected else { return }
-                        self.runScript(pending, in: sess)
+                        guard let state = cbBox?.state, let sess, sess.isConnected else { return }
+                        state.runScript(pending, in: sess)
                     }
                 }
             }
